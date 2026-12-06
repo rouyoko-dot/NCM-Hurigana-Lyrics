@@ -1,0 +1,51 @@
+# ============================================
+# 这个文件告诉 Git：哪些东西不要上传到 GitHub
+# 规则从上到下生效，越具体的规则写在越后面
+# ============================================
+
+# ---- 1. 打包产物（体积很大，且随时能重新生成）----
+**/build/
+**/dist/
+**/release/
+**/debug/
+
+# ---- 2. 可执行文件和压缩包（Release 附件单独上传，不进代码仓库）----
+*.exe
+*.dll
+*.pyd
+*.pkg
+*.pyz
+*.zip
+
+# ---- 3. Python 缓存 ----
+__pycache__/
+*.py[cod]
+
+# ---- 4. 日志文件（运行时产生，没有上传价值）----
+*.log
+*.log.*
+
+# ---- 5. 个人数据（每个人本机自己生成，不该混进公共仓库）----
+2026-11-21/furigana-overlay/work/src/data/settings.json
+2026-11-21/furigana-overlay/work/src/data/offsets.json
+2026-11-21/furigana-overlay/work/src/data/pronunciations.json
+2026-11-21/furigana-overlay/work/src/data/lyrics_cache.json
+2026-11-21/furigana-overlay/work/src/data/lyrics_match.json
+2026-11-21/furigana-overlay/work/src/data/lyrics/
+
+# ---- 6. 研发过程记录（截图和测试证据，不参与运行）----
+2026-11-21/furigana-overlay/outputs/screenshots/
+2026-11-21/furigana-overlay/work/evidence/
+.screenshots/
+
+# ---- 7. 系统临时文件 ----
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---- 8. 本地保留但不公开的文件 ----
+# 需求文档只留在本机，不上传 GitHub
+/需求.txt
+/2026-11-20/furigana-requirements-v2/outputs/网易云日语歌词假名注音-需求文档-v2.md
+# 编辑器/助手生成的附件缓存
+.trae/
