@@ -502,6 +502,11 @@ class App:
         title, artist = self._song_pair()
         return self.pron.merged_for(title, artist)
 
+    def _override_kinds(self) -> dict:
+        """取"当前这首歌最终生效的读音类型表"（平假名/英文）。"""
+        title, artist = self._song_pair()
+        return self.pron.merged_kinds_for(title, artist)
+
     def _reading_candidates(self, word: str):
         """给「修改读音」弹窗准备候选读音：本曲库 → 全局库 → 内置多音字表。
 
@@ -554,27 +559,43 @@ class App:
 
     def _open_word_dialog(self, word: str, reading: str, song_label: str):
         """弹出编辑窗口，保存后立刻重算整份歌词。"""
+        title, artist = self._song_pair()
+        # 当前自定义读音存在哪个范围（本曲/全局）；弹窗据此预选，删除时不会删错
+        current_scope = self.pron.reading_scope(word, title, artist)
+        # 当前自定义读音和类型：即使当前模式不显示它，弹窗也能正确预填
+        current_custom = self.pron.get_reading(word, title, artist) or reading
+        current_kind = self.pron.reading_kind(word, title, artist)
         # 候选：本曲/全局里已存过的读音 + 内置常用多音字表
-        dialog = WordEditDialog(word, reading, song_label, parent=None,
-                                candidates=self._reading_candidates(word))
+        dialog = WordEditDialog(
+            word, current_custom, song_label, parent=None,
+            candidates=self._reading_candidates(word),
+            scope=current_scope or pronunciation.SCOPE_SONG,
+            kind=current_kind)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        new_reading, scope = dialog.values()
-        if not new_reading:
-            return
+        new_reading, scope, kind = dialog.values()
 
-        title, artist = self._song_pair()
         scope_name = "全局" if scope == pronunciation.SCOPE_GLOBAL else "仅本曲"
-        saved = self.pron.set_reading(word, new_reading, scope, title, artist)
+        kind_name = {
+            pronunciation.KIND_HIRAGANA: "平假名",
+            pronunciation.KIND_ENGLISH: "英文",
+        }.get(kind, kind)
+        # 留空 = 删除当前范围的自定义读音，恢复默认
+        saved = self.pron.set_reading(
+            word, new_reading, scope, title, artist, kind)
         # 先改内存再重算：即使存盘失败，本次使用也立刻生效（只是重启后会丢）
         self._reannotate()
         if self.panel.isVisible():
             self.panel.set_report(self._build_report(
                 self.last_ncm, self.last_audio, self.last_status))
+        if new_reading:
+            action = "已保存并生效" if saved else "已生效但存盘失败"
+        else:
+            action = "已删除自定义读音" if saved else "已删除但存盘失败"
         print(
-            f"[纠错] {'已保存并生效' if saved else '已生效但存盘失败'}"
+            f"[纠错] {action}"
             f"：词={word!r} 原读音={reading!r} → 新读音={new_reading!r}"
-            f" 范围={scope_name} 歌曲={song_label}",
+            f" 类型={kind_name} 范围={scope_name} 歌曲={song_label}",
             flush=True,
         )
 
@@ -587,18 +608,22 @@ class App:
         """
         title, artist = self._song_pair()
         song_label = f"{title or '未知歌曲'} — {artist or '未知歌手'}"
+        # 当前这条手动补读音存在哪个范围；弹窗据此预选，删除时不会删错
+        current_scope = self.pron.manual_scope_for(
+            title, artist, line_index, line_text, char, occ)
         current = self.pron.manual_for(title, artist, line_index, line_text) \
             .get((char, occ), "")
         dialog = WordEditDialog(
             f"{char}（第 {occ + 1} 个）", current, song_label, parent=None,
-            candidates=self._reading_candidates(char))
+            candidates=self._reading_candidates(char),
+            scope=current_scope or pronunciation.SCOPE_SONG,
+            show_kind=False)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        new_reading, scope = dialog.values()
-        if not new_reading:
-            return
+        new_reading, scope, _kind = dialog.values()
 
         scope_name = "全局" if scope == pronunciation.SCOPE_GLOBAL else "仅本曲"
+        # 留空 = 删除当前范围的这条手动补读音，恢复默认
         saved = self.pron.set_manual_reading(
             char, new_reading, occ, line_index, line_text, scope, title, artist)
         # 整份重算：同一行其他位置、其他行都不会被误改
@@ -606,8 +631,12 @@ class App:
         if self.panel.isVisible():
             self.panel.set_report(self._build_report(
                 self.last_ncm, self.last_audio, self.last_status))
+        if new_reading:
+            action = "已保存并生效" if saved else "已生效但存盘失败"
+        else:
+            action = "已删除手动补读音" if saved else "已删除但存盘失败"
         print(
-            f"[纠错] {'已保存并生效' if saved else '已生效但存盘失败'}"
+            f"[纠错] {action}"
             f"：手动补读音 行={line_index + 1} 汉字={char!r}"
             f" 第{occ + 1}次出现 → {new_reading!r}"
             f" 范围={scope_name} 歌曲={song_label}",
@@ -704,7 +733,8 @@ class App:
             flags=[line.is_translation for line in self.doc.lines],
             log_key=f"{self.doc.title}|{self.doc.artist}",
             log_label=f"{self.doc.title or '未知歌曲'} / {self.doc.artist or '未知歌手'}",
-            katakana_mode=self.settings.katakana_mode)
+            katakana_mode=self.settings.katakana_mode,
+            override_kinds=self._override_kinds())
         self._align_translation_flags()
         self._apply_manual_readings()
         self.timed_all = list(zip([line.time_ms for line in self.doc.lines], self.annotated))
@@ -2134,7 +2164,8 @@ class App:
             act.triggered.connect(lambda _c=False, v=value: self._set_secondary(v))
             self.act_secondary_actions[value] = act
 
-        # 片假名标注模式三选一：关 / 平假名 / 英文。和设置、齿轮菜单同一份数据。
+        # 片假名标注模式三选一：关 / 平假名 / 英文。
+        # 罗马音不单独占一档，按平假名类型的自定义读音显示。
         self.act_katakana_menu = menu.addMenu("片假名标注")
         self.act_katakana_actions = {}
         katakana_group = QActionGroup(self.act_katakana_menu)
@@ -2561,8 +2592,8 @@ class App:
     def _set_katakana_mode(self, value: str):
         """切换「片假名标注模式」：关 / 平假名 / 英文。
 
-        只影响自动标注：用户右键给某个词单独指定的读音永远优先，
-        不会因为这里切换模式而被覆盖，也不影响全局设定之外的其它词。
+        自定义读音会按类型跟随模式：每种模式只显示对应类型的自定义，
+        类型不匹配时用自动注音；选「关」时所有注音都隐藏。
         """
         if value not in settings_store.Settings.KATAKANA_MODES:
             return
@@ -2697,7 +2728,8 @@ class App:
             flags=[line.is_translation for line in doc.lines],
             log_key=f"{title}|{artist}",
             log_label=f"{title or '未知歌曲'} / {artist or '未知歌手'}",
-            katakana_mode=self.settings.katakana_mode)
+            katakana_mode=self.settings.katakana_mode,
+            override_kinds=self._override_kinds())
         # 以解析结果为准对齐标记：防止「Weekend 愛？」这类行在注音阶段
         # 被误判成译文而从原文行序里消失。
         self._align_translation_flags()

@@ -167,6 +167,29 @@ def normalize_display_reading(text: str):
     return value, 1.0
 
 
+def _custom_kind(kind: str, text: str) -> str:
+    """确定一条自定义读音属于哪种类型。
+
+    优先用用户在修改窗口里选的类型；老数据没有类型时按内容猜：
+    含假名 → 平假名；带连字符的拉丁字母（ru-ru 这种罗马音）→ 平假名；
+    其它拉丁字母（rule / speed）→ 英文。
+    旧测试版的 romaji 类型统一归入平假名。
+    """
+    kind = (kind or "").strip().lower()
+    if kind == "romaji":
+        return "hiragana"
+    if kind in ("hiragana", "english"):
+        return kind
+    value = text or ""
+    if KANA_RE.search(value):
+        return "hiragana"
+    if re.fullmatch(r"[a-z]+(?:-[a-z]+)+", value.lower()):
+        return "hiragana"
+    if LATIN_RE.search(value):
+        return "english"
+    return "hiragana"
+
+
 def _align(surface: str, reading: str):
     """把「词面」和「读音」对齐，切成 [(汉字段, 该段读音), (假名, "")...]。
 
@@ -262,41 +285,70 @@ def _merge_fixed_words(pieces, overrides=None):
 
 
 def _non_kanji_piece(surface: str, norm_surface: str, overrides: dict,
-                     katakana_mode: str, pos: str) -> RubyPiece:
+                     katakana_mode: str, pos: str,
+                     override_kinds: dict | None = None) -> RubyPiece:
     """不含汉字的词怎么显示（假名 / 片假名 / 数字 / 标点 / 图形 / 英文）。
 
     优先级：
-    1. 用户在这个词上单独指定过读音（本曲/全局都算）→ 显示用户读音；
+    1. 数字 / 标点 / 英文等非片假名 → 用户读音优先，不受片假名开关影响；
     2. 纯片假名 → 按"片假名标注模式"：
-         hiragana → 上方标平假名；english → 上方标英文（查不到就留空）；
-         关        → 不标，但仍保留整词，用户右键能单独指定；
+         off      → 不显示（自定义读音也隐藏）；
+         hiragana → 标平假名（罗马音类型的自定义也在这里显示）；
+         english  → 标英文；
+       如果用户自定义读音的类型和当前模式一致，就显示自定义；
+       类型不一致或没有自定义，就用自动注音。
     3. 数字 / 标点 / 图形 → 不自动标，但保留整词，右键可自定义读音；
     4. 英文单词 → 同样保留整词，右键可自定义读音（不自动标）；
     5. 平假名 / 空白 → 保持原样，不参与右键改读音。
     """
-    # 1) 用户覆盖优先（数字、标点、片假名都能在弹窗里单独指定）
-    custom = overrides.get(surface) or overrides.get(norm_surface)
-    if custom:
-        display, scale = normalize_display_reading(custom)
-        if display:
-            return RubyPiece(surface, display, surface, display, pos=pos,
-                             ruby_scale=scale)
+    override_kinds = override_kinds or {}
+    # 先判断是不是纯片假名词：它的注音要受「片假名标注」开关控制
+    # （数字、标点、英文单词不算，它们的手动读音不受这个开关影响）。
+    is_katakana = bool(surface and KATAKANA_LETTER_RE.search(surface)
+                       and not HIRAGANA_RE.search(surface))
 
-    # 2) 纯片假名：按模式自动标平假名或英文
-    #    必须含真正的片假名字母，避免「・」「ー」这类符号被标成自己
-    if (surface and KATAKANA_LETTER_RE.search(surface)
-            and not HIRAGANA_RE.search(surface)):
+    custom = overrides.get(surface) or overrides.get(norm_surface)
+    custom_display = ""
+    custom_scale = 1.0
+    custom_kind = ""
+    if custom:
+        custom_display, custom_scale = normalize_display_reading(custom)
+        raw_kind = (override_kinds.get(surface)
+                    or override_kinds.get(norm_surface) or "")
+        custom_kind = _custom_kind(raw_kind, custom_display)
+
+    # 1) 非片假名：自定义读音永远优先，不受片假名开关影响
+    if not is_katakana:
+        if custom_display:
+            return RubyPiece(surface, custom_display, surface, custom_display,
+                             pos=pos, ruby_scale=custom_scale)
+    else:
+        # 2) 纯片假名：按模式显示，只有类型匹配的自定义才优先
+        if katakana_mode == "off":
+            # 选「无」：不画注音，但保留自定义读音供右键查看/删除
+            return RubyPiece(surface, "", surface, custom_display, pos=pos)
         if katakana_mode == "hiragana":
+            if custom_display and custom_kind == "hiragana":
+                return RubyPiece(surface, custom_display, surface,
+                                 custom_display, pos=pos,
+                                 ruby_scale=custom_scale)
             reading = kata2hira(surface)
-            return RubyPiece(surface, reading, surface, reading, pos=pos)
+            return RubyPiece(surface, reading, surface,
+                             custom_display or reading, pos=pos)
         if katakana_mode == "english":
+            if custom_display and custom_kind == "english":
+                return RubyPiece(surface, custom_display, surface,
+                                 custom_display, pos=pos,
+                                 ruby_scale=custom_scale)
             reading = reading_tables.english_for(surface)
             if reading:
                 # 英文注音统一小写、字号 0.8
-                return RubyPiece(surface, reading, surface, reading, pos=pos,
+                return RubyPiece(surface, reading, surface,
+                                 custom_display or reading, pos=pos,
                                  ruby_scale=0.8)
-        # 关 / 英文表查不到：不标，但保留整词，右键可单独指定
-        return RubyPiece(surface, "", surface, "", pos=pos)
+            return RubyPiece(surface, "", surface, custom_display, pos=pos)
+        # 未知模式：当作关处理
+        return RubyPiece(surface, "", surface, custom_display, pos=pos)
 
     # 3) 数字 / 标点 / 图形：保留整词供右键自定义（按文字生效）
     if (surface.strip() and not HIRAGANA_RE.search(surface)
@@ -338,7 +390,8 @@ class FuriganaEngine:
 
     def annotate_line(self, text: str, overrides=None,
                       is_translation=None, changes_out=None,
-                      katakana_mode: str = "off") -> AnnotatedLine:
+                      katakana_mode: str = "off",
+                      override_kinds: dict | None = None) -> AnnotatedLine:
         """给一行歌词做注音。
 
         is_translation：加载歌词时已经明确标好的"这是翻译行"（True/False）；
@@ -349,8 +402,8 @@ class FuriganaEngine:
         如果这个词在表里，就用用户的读音覆盖掉。
         查不到时自然还是词典读音，所以最终优先级是「本曲 > 全局 > 词典」。
 
-        katakana_mode：片假名标注模式 off/hiragana/english，
-        只影响"自动标注"，用户覆盖永远优先。
+        katakana_mode：片假名标注模式 off/hiragana/english。
+        override_kinds：{词: 读音类型}，用来判断自定义读音该在哪个模式显示。
         """
         if not text.strip():
             return AnnotatedLine(text, [], "")
@@ -403,7 +456,8 @@ class FuriganaEngine:
             # （可能显示用户读音、片假名模式注音，或只是保留整词供右键）
             if not KANJI_RE.search(norm_surface):
                 pieces.append(_non_kanji_piece(
-                    surface, norm_surface, overrides, katakana_mode, pos))
+                    surface, norm_surface, overrides, katakana_mode, pos,
+                    override_kinds))
                 continue
 
             # 词典里查不到读音 → 不猜，原样显示
@@ -444,15 +498,18 @@ class FuriganaEngine:
 
     def annotate_lines(self, texts, overrides=None, flags=None,
                        log_key=None, log_label="",
-                       katakana_mode: str = "off") -> list:
+                       katakana_mode: str = "off",
+                       override_kinds: dict | None = None) -> list:
         """批量注音（加载歌词时一次做完，避免每帧都算）。
 
         flags：逐行的"翻译行"标记（来自 lyrics.LyricLine.is_translation）。
         传了就一直沿用，保证"加载 → 过滤 → 绘制"看到的是同一个标记。
         log_key 相同（同一首歌）时只打一次字形还原汇总，避免刷屏。
         katakana_mode：片假名标注模式，逐行原样传给 annotate_line。
+        override_kinds：{词: 读音类型}，逐行原样传给 annotate_line。
         """
         overrides = overrides or {}
+        override_kinds = override_kinds or {}
         if flags is None:
             # None = 不知道原文/译文，交给 annotate_line 的启发式判断；
             # 不能填 False，False 表示"明确是原文"，会跳过启发式。
@@ -464,7 +521,8 @@ class FuriganaEngine:
             changes = []
             result.append(self.annotate_line(
                 text, overrides, is_translation=is_translation,
-                changes_out=changes, katakana_mode=katakana_mode))
+                changes_out=changes, katakana_mode=katakana_mode,
+                override_kinds=override_kinds))
             if changes:
                 changed_lines.append((index + 1, changes))
         self._log_variants(log_key, log_label, changed_lines)

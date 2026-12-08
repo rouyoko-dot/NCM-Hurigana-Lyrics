@@ -12,10 +12,14 @@
 
 存盘格式（data/pronunciations.json）：
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "global": {"君": "きみ"},
+  "global_kinds": {"君": "hiragana"},
   "songs": {
     "助演男優賞|Creepy Nuts": {"君": "きみ"}
+  },
+  "song_kinds": {
+    "助演男優賞|Creepy Nuts": {"君": "hiragana"}
   },
   "romaji": {
     "助演男優賞|Creepy Nuts": {"12": "kimi no koe"}
@@ -32,9 +36,11 @@
   }
 }
 
-版本 3 与版本 2 的结构完全相同，只是把"读音可以是拉丁字母"这件事正式写进约定：
-数字、标点、图形也可以右键指定读音（例如 "1" → "one"），英文注音统一小写显示。
-老版本（1/2）的纠错库照常读取，不需要迁移；导出时统一写成 3。
+版本 4 给每条自定义读音增加了类型（hiragana / english）。
+罗马音和假名一样归入 hiragana，在「平假名」模式下显示；
+纯英文单词归入 english，在「英文」模式下显示。
+老版本（1/2/3）没有类型字段，读取时按内容自动补：
+含假名或带连字符的拉丁字母（ru-ru）→平假名，其它拉丁字母→英文。
 
 manual 是"手动补读音"：给词典查不到读音的汉字单独补一条。
 occ 是这个汉字在同一行里第几次出现（从 0 开始），
@@ -51,15 +57,52 @@ occ 是这个汉字在同一行里第几次出现（从 0 开始），
 
 import json
 import os
+import re
 import tempfile
 
 # 当前数据格式版本。以后字段结构变化时 +1，并在 _parse 里做兼容处理。
-# v3：读音允许拉丁字母（数字/标点/图形的英文读音），结构与 v2 相同，老库照常读。
-SCHEMA_VERSION = 3
+# v4：给每条自定义读音增加“类型”（平假名/英文），老库自动补类型。
+# 罗马音不单独占一种类型，统一归入平假名，跟着「平假名」模式显示。
+SCHEMA_VERSION = 4
 
 # 两种作用范围的名字（界面上、日志里都用这两个值）
 SCOPE_SONG = "song"
 SCOPE_GLOBAL = "global"
+
+# 自定义读音的两种类型：决定它在哪个“片假名标注”模式下显示。
+# 罗马音不单独占一种类型，按平假名处理；用户可以用拉丁字母输入罗马音。
+KIND_HIRAGANA = "hiragana"
+KIND_ENGLISH = "english"
+READING_KINDS = (KIND_HIRAGANA, KIND_ENGLISH)
+
+
+def infer_kind(reading: str) -> str:
+    """没有明确类型时，按读音内容猜一个默认类型。
+
+    - 含假名 → 平假名；
+    - 带连字符的拉丁字母（ru-ru 这种罗马音写法）→ 平假名；
+    - 其它拉丁字母 → 英文（rule / speed 这种单词）。
+    猜不准时用户可以在修改窗口里手动改类型。
+    """
+    value = (reading or "").strip()
+    if not value:
+        return ""
+    if re.search(r"[\u3040-\u30ff]", value):
+        return KIND_HIRAGANA
+    lower = value.lower()
+    if re.fullmatch(r"[a-z]+(?:-[a-z]+)+", lower):
+        return KIND_HIRAGANA
+    if re.search(r"[A-Za-z]", value):
+        return KIND_ENGLISH
+    return KIND_HIRAGANA
+
+
+def _coerce_kind(kind: str) -> str:
+    """把旧数据里的类型转成当前支持的两种；romaji 统一归入平假名。"""
+    value = (kind or "").strip().lower()
+    if value == "romaji":
+        return KIND_HIRAGANA
+    return value if value in READING_KINDS else ""
 
 
 def _song_key(title: str, artist: str) -> str:
@@ -77,8 +120,12 @@ class PronStore:
         self.path = path
         # 全局纠错：{词: 读音}
         self.global_map = {}
+        # 全局读音类型：{词: hiragana/english}
+        self.global_kinds = {}
         # 分曲纠错：{"歌名|歌手": {词: 读音}}
         self.song_maps = {}
+        # 分曲读音类型：{"歌名|歌手": {词: hiragana/english}}
+        self.song_kinds = {}
         # 罗马音按行覆盖：{"歌名|歌手": {"行号": "整行罗马音"}}
         # 行号从 0 开始，和 main.view_lines 的下标一致；存成字符串方便 JSON 读写。
         self.romaji_maps = {}
@@ -98,7 +145,9 @@ class PronStore:
     def load(self):
         """从磁盘读纠错库。任何异常都只记日志，绝不影响程序启动。"""
         self.global_map = {}
+        self.global_kinds = {}
         self.song_maps = {}
+        self.song_kinds = {}
         self.romaji_maps = {}
         self.manual_global = []
         self.manual_songs = {}
@@ -119,7 +168,8 @@ class PronStore:
             self.load_error = "格式不正确（不是 JSON 对象）"
             print(f"[纠错] 纠错库格式不正确，已按空库运行：{self.path}", flush=True)
             return
-        (self.global_map, self.song_maps, self.romaji_maps,
+        (self.global_map, self.global_kinds, self.song_maps,
+         self.song_kinds, self.romaji_maps,
          self.manual_global, self.manual_songs) = parsed
         romaji_lines = sum(len(t) for t in self.romaji_maps.values())
         manual_count = len(self.manual_global) + sum(
@@ -142,8 +192,7 @@ class PronStore:
         if not isinstance(data, dict):
             return None
 
-        # 版本号：本版认识 1 / 2 / 3（1、2 的结构和 3 一致：三个顶层表 + manual）。
-        # 将来如果出现 4，这里要加转换逻辑。
+        # 版本号：本版认识 1 / 2 / 3 / 4（老版本没有类型字段，下面会自动补）。
         version = data.get("schema_version", SCHEMA_VERSION)
         if not isinstance(version, int) or version > SCHEMA_VERSION:
             print(
@@ -176,6 +225,45 @@ class PronStore:
                     song_maps[key] = clean
         elif raw_songs not in (None, {}):
             print("[纠错] 分曲纠错字段不是对象，已忽略", flush=True)
+
+        # 读音类型：{"global": {词: 类型}, "songs": {"歌名|歌手": {词: 类型}}}
+        global_kinds = {}
+        raw_gk = data.get("global_kinds", {})
+        if isinstance(raw_gk, dict):
+            for word, kind in raw_gk.items():
+                if isinstance(word, str) and word.strip() and isinstance(kind, str):
+                    normalized = _coerce_kind(kind)
+                    if normalized:
+                        global_kinds[word] = normalized
+        song_kinds = {}
+        raw_sk = data.get("song_kinds", {})
+        if isinstance(raw_sk, dict):
+            for key, table in raw_sk.items():
+                if not isinstance(key, str) or not isinstance(table, dict):
+                    continue
+                clean = {}
+                for word, kind in table.items():
+                    if not isinstance(word, str) or not word.strip() \
+                            or not isinstance(kind, str):
+                        continue
+                    normalized = _coerce_kind(kind)
+                    if normalized:
+                        clean[word] = normalized
+                if clean:
+                    song_kinds[key] = clean
+
+        # 老版本没有类型字段：按读音内容补默认类型
+        global_kinds = {
+            word: global_kinds.get(word) or infer_kind(reading)
+            for word, reading in global_map.items()
+        }
+        for key, table in song_maps.items():
+            old = song_kinds.get(key, {})
+            song_kinds[key] = {
+                word: old.get(word) or infer_kind(reading)
+                for word, reading in table.items()
+            }
+        song_kinds = {key: table for key, table in song_kinds.items() if table}
 
         # 罗马音覆盖：{"歌名|歌手": {"行号": "整行罗马音"}}
         romaji_maps = {}
@@ -214,8 +302,8 @@ class PronStore:
         elif raw_manual not in (None, {}):
             print("[纠错] 手动补读音字段不是对象，已忽略", flush=True)
 
-        return (global_map, song_maps, romaji_maps,
-                manual_global, manual_songs)
+        return (global_map, global_kinds, song_maps, song_kinds,
+                romaji_maps, manual_global, manual_songs)
 
     @staticmethod
     def _clean_manual(raw, with_line: bool):
@@ -270,7 +358,9 @@ class PronStore:
         payload = {
             "schema_version": SCHEMA_VERSION,
             "global": self.global_map,
+            "global_kinds": self.global_kinds,
             "songs": self.song_maps,
+            "song_kinds": self.song_kinds,
             "romaji": self.romaji_maps,
             "manual": {
                 "global": self.manual_global,
@@ -324,6 +414,48 @@ class PronStore:
         song_map, global_map = self.maps_for(title, artist)
         return song_map.get(word) or global_map.get(word) or ""
 
+    def reading_scope(self, word: str, title: str, artist: str) -> str:
+        """查一个词的自定义读音存在哪个范围。
+
+        返回 SCOPE_SONG / SCOPE_GLOBAL；没有自定义时返回空字符串。
+        修改读音窗口用它预选范围，避免用户想删除时删错地方。
+        """
+        word = (word or "").strip()
+        if not word:
+            return ""
+        song_map, global_map = self.maps_for(title, artist)
+        if word in song_map:
+            return SCOPE_SONG
+        if word in global_map:
+            return SCOPE_GLOBAL
+        return ""
+
+    def reading_kind(self, word: str, title: str, artist: str) -> str:
+        """查一个词的自定义读音类型：平假名 / 英文（罗马音归平假名）。
+
+        没有自定义读音时返回空字符串。优先级和读音一样：本曲 > 全局。
+        """
+        word = (word or "").strip()
+        if not word:
+            return ""
+        key = _song_key(title, artist)
+        song_map, global_map = self.maps_for(title, artist)
+        if word in song_map:
+            return (self.song_kinds.get(key, {}).get(word)
+                    or infer_kind(song_map[word]))
+        if word in global_map:
+            return (self.global_kinds.get(word)
+                    or infer_kind(global_map[word]))
+        return ""
+
+    def merged_kinds_for(self, title: str, artist: str) -> dict:
+        """返回当前这首歌最终生效的「词 → 读音类型」表（本曲覆盖全局）。"""
+        merged = self.merged_for(title, artist)
+        return {
+            word: self.reading_kind(word, title, artist) or infer_kind(reading)
+            for word, reading in merged.items()
+        }
+
     # ------------------------------------------------------------------
     # 手动补读音：按「行 + 汉字 + 出现序号」定位
     # ------------------------------------------------------------------
@@ -344,37 +476,67 @@ class PronStore:
                 result[(entry["char"], entry["occ"])] = entry["reading"]
         return result
 
+    def manual_scope_for(self, title: str, artist: str, line_index: int,
+                         line_text: str, char: str, occ: int) -> str:
+        """查一条手动补读音存在哪个范围：本曲 / 全局；没有返回空。
+
+        优先级和 manual_for 一致：本曲优先于全局。
+        """
+        char = (char or "").strip()
+        key = _song_key(title, artist)
+        for entry in self.manual_songs.get(key, []):
+            if (entry["line"] == line_index and entry["text"] == line_text
+                    and entry["char"] == char and entry["occ"] == occ):
+                return SCOPE_SONG
+        for entry in self.manual_global:
+            if (entry["text"] == line_text and entry["char"] == char
+                    and entry["occ"] == occ):
+                return SCOPE_GLOBAL
+        return ""
+
     def set_manual_reading(self, char: str, reading: str, occ: int,
                            line_index: int, line_text: str, scope: str,
                            title: str, artist: str) -> bool:
-        """写入/更新一条手动补读音并立刻落盘。"""
+        """写入/更新一条手动补读音并立刻落盘。
+
+        reading 为空时表示删除当前作用范围的这条记录，恢复默认。
+        """
         char = (char or "").strip()
         reading = (reading or "").strip()
         line_text = line_text or ""
-        if not char or not reading or not line_text:
+        if not char or not line_text:
             return False
         occ = max(0, int(occ))
         if scope == SCOPE_GLOBAL:
+            # 先删掉同一位置的旧记录；有内容时再写回新值
             self.manual_global = [
                 e for e in self.manual_global
                 if not (e["text"] == line_text and e["char"] == char
                         and e["occ"] == occ)
             ]
-            self.manual_global.append({
-                "text": line_text, "char": char, "occ": occ, "reading": reading,
-            })
+            if reading:
+                self.manual_global.append({
+                    "text": line_text, "char": char, "occ": occ,
+                    "reading": reading,
+                })
         else:
             key = _song_key(title, artist)
-            table = self.manual_songs.setdefault(key, [])
+            table = self.manual_songs.get(key, [])
             table[:] = [
                 e for e in table
                 if not (e["line"] == line_index and e["char"] == char
                         and e["occ"] == occ)
             ]
-            table.append({
-                "line": line_index, "text": line_text,
-                "char": char, "occ": occ, "reading": reading,
-            })
+            if reading:
+                table.append({
+                    "line": line_index, "text": line_text,
+                    "char": char, "occ": occ, "reading": reading,
+                })
+            # 本曲表空了就删掉整首，避免留下空壳
+            if table:
+                self.manual_songs[key] = table
+            else:
+                self.manual_songs.pop(key, None)
         return self.save()
 
     def manual_count(self) -> int:
@@ -430,17 +592,40 @@ class PronStore:
     # 修改
     # ------------------------------------------------------------------
     def set_reading(self, word: str, reading: str, scope: str,
-                    title: str, artist: str) -> bool:
-        """写入一条纠错并立刻落盘。返回是否保存成功。"""
+                    title: str, artist: str, kind: str = "") -> bool:
+        """写入一条纠错并立刻落盘。返回是否保存成功。
+
+        reading 为空时表示删除当前作用范围的这条纠错，恢复默认读音。
+        kind 是读音类型（平假名/英文）；为空时按内容自动判断，罗马音归平假名。
+        """
         word = (word or "").strip()
         reading = (reading or "").strip()
-        if not word or not reading:
+        if not word:
             return False
+        kind = _coerce_kind(kind) or infer_kind(reading)
         if scope == SCOPE_GLOBAL:
-            self.global_map[word] = reading
+            if reading:
+                self.global_map[word] = reading
+                self.global_kinds[word] = kind
+            else:
+                self.global_map.pop(word, None)
+                self.global_kinds.pop(word, None)
         else:
             key = _song_key(title, artist)
-            self.song_maps.setdefault(key, {})[word] = reading
+            table = self.song_maps.get(key)
+            if reading:
+                self.song_maps.setdefault(key, {})[word] = reading
+                self.song_kinds.setdefault(key, {})[word] = kind
+            elif table is not None:
+                table.pop(word, None)
+                # 本曲表空了就删掉整首，避免留下空壳
+                if not table:
+                    self.song_maps.pop(key, None)
+                kinds = self.song_kinds.get(key)
+                if kinds is not None:
+                    kinds.pop(word, None)
+                    if not kinds:
+                        self.song_kinds.pop(key, None)
         return self.save()
 
     def counts(self):
@@ -454,7 +639,9 @@ class PronStore:
     def clear_all(self):
         """清空全局 + 分曲纠错 + 罗马音覆盖 + 手动补读音，并落盘。"""
         self.global_map.clear()
+        self.global_kinds.clear()
         self.song_maps.clear()
+        self.song_kinds.clear()
         self.romaji_maps.clear()
         self.manual_global.clear()
         self.manual_songs.clear()
@@ -469,7 +656,9 @@ class PronStore:
             payload = {
                 "schema_version": SCHEMA_VERSION,
                 "global": self.global_map,
+                "global_kinds": self.global_kinds,
                 "songs": self.song_maps,
+                "song_kinds": self.song_kinds,
                 "romaji": self.romaji_maps,
                 "manual": {
                     "global": self.manual_global,
@@ -502,16 +691,23 @@ class PronStore:
             print("[纠错] 导入失败：文件不是有效的纠错库", flush=True)
             return 0, 0
 
-        imported_global, imported_songs, imported_romaji, \
+        imported_global, imported_global_kinds, imported_songs, \
+            imported_song_kinds, imported_romaji, \
             imported_manual_global, imported_manual_songs = parsed
         added = 0
         for word, reading in imported_global.items():
             self.global_map[word] = reading
+            self.global_kinds[word] = (
+                imported_global_kinds.get(word) or infer_kind(reading))
             added += 1
         for song_key, table in imported_songs.items():
             target = self.song_maps.setdefault(song_key, {})
+            target_kinds = self.song_kinds.setdefault(song_key, {})
+            imported_kinds = imported_song_kinds.get(song_key, {})
             for word, reading in table.items():
                 target[word] = reading
+                target_kinds[word] = (
+                    imported_kinds.get(word) or infer_kind(reading))
                 added += 1
         for song_key, table in imported_romaji.items():
             target = self.romaji_maps.setdefault(song_key, {})

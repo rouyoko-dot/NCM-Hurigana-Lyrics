@@ -1,7 +1,7 @@
 VSVersionInfo(
     ffi=FixedFileInfo(
-        filevers=(1, 1, 2, 0),
-        prodvers=(1, 1, 2, 0),
+        filevers=(1, 1, 3, 0),
+        prodvers=(1, 1, 3, 0),
         mask=0x3f,
         flags=0x0,
         OS=0x40004,
@@ -16,16 +16,16 @@ VSVersionInfo(
                 [
                     StringStruct("CompanyName", "好呆呆"),
                     StringStruct("FileDescription", "NCM Hurigana Lyrics"),
-                    StringStruct("FileVersion", "1.1.2.0"),
-                    StringStruct("InternalName", "网易云振假名桌面歌词"),
+                    StringStruct("FileVersion", "1.1.3.0"),
+                    StringStruct("InternalName", "NCM-Hurigana-Lyrics"),
                     StringStruct("LegalCopyright", "© 2026 好呆呆"),
                     StringStruct(
                         "Comments",
                         "https://github.com/rouyoko-dot/NCM-Hurigana-Lyrics",
                     ),
-                    StringStruct("OriginalFilename", "网易云振假名桌面歌词.exe"),
+                    StringStruct("OriginalFilename", "NCM-Hurigana-Lyrics.exe"),
                     StringStruct("ProductName", "NCM Hurigana Lyrics"),
-                    StringStruct("ProductVersion", "1.1.2"),
+                    StringStruct("ProductVersion", "1.1.3"),
                 ],
             )
         ]),

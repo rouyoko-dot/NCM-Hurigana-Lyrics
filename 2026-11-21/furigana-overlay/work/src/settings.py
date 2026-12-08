@@ -40,8 +40,8 @@ class Settings:
     align: str = "center"            # 对齐：center/left/right/split（split=左右分离）
     # 副行内容三选一：none=无、translation=中文翻译、romaji=罗马音
     secondary_content: str = "translation"
-    # 片假名标注模式：off=关（默认）、hiragana=上方标平假名、english=上方标英文。
-    # 只影响"自动标注"；用户在歌词上右键单独指定的读音永远优先，不受这里影响。
+    # 片假名标注模式：off=关（默认）、hiragana=平假名、english=英文。
+    # 罗马音不单独占一档，按平假名类型的自定义读音显示。
     katakana_mode: str = "off"
     auto_fetch: bool = True          # 本地没有 LRC 时，是否联网向网易云抓词
     # 网易云直连：用客户端进度条上的真实位置校正秒表。
@@ -121,6 +121,9 @@ class Settings:
             self.orientation = "horizontal"
         if self.secondary_content not in self.SECONDARY_MODES:
             self.secondary_content = "translation"
+        # 旧测试版可能保存过 romaji，取消这一档后按最接近的平假名处理
+        if self.katakana_mode == "romaji":
+            self.katakana_mode = "hiragana"
         if self.katakana_mode not in self.KATAKANA_MODES:
             self.katakana_mode = "off"
         # 窗口位置/尺寸：位置允许为负（副屏在主屏左侧时坐标是负的），

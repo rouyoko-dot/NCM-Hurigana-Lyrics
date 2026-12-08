@@ -28,7 +28,7 @@ ICON_PATH = os.path.join(app_paths.ASSETS_DIR, "app_icon.png")
 APP_TITLE_CN = "网易云振假名桌面歌词"
 APP_TITLE_EN = "NCM Furigana Desktop Lyrics"
 APP_PRODUCER = "制作人（Producer）：by 好呆呆"
-APP_VERSION = "版本（Version）：v1.1.2"
+APP_VERSION = "版本（Version）：v1.1.3"
 APP_COPYRIGHT = "© 2026 好呆呆. 保留所有权利."
 
 # 五行文字的排版模板：(字体档位 0=主标题 / 1=副标题 / 2=小字, 顶部 y, 行高)

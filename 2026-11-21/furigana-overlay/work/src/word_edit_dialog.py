@@ -8,6 +8,8 @@
 - QInputDialog 只能收一个文本，无法满足这两点。
 """
 
+import re
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
@@ -99,7 +101,8 @@ class WordEditDialog(QDialog):
     """改一个词的读音，并带一个内嵌的假名软键盘。"""
 
     def __init__(self, word: str, reading: str, song_label: str, parent=None,
-                 candidates=None):
+                 candidates=None, scope: str = pronunciation.SCOPE_SONG,
+                 kind: str = "", show_kind: bool = True):
         super().__init__(parent)
         self.setWindowTitle("修改读音")
         self.setMinimumWidth(460)
@@ -147,6 +150,46 @@ class WordEditDialog(QDialog):
         self._edit.setPlaceholderText("例：きみ / キミ / kimi")
         layout.addWidget(QLabel("新读音（平假名 / 片假名 / 罗马字都行）："))
         layout.addWidget(self._edit)
+        # 明确告诉用户：清空也能保存，而且清空就是删除这条自定义
+        empty_tip = QLabel(
+            "留空保存 = 删除当前作用范围的自定义读音，恢复默认。\n"
+            "如果这是片假名自动注音，留空不会关闭开关；要完全不显示，"
+            "请把「片假名标注」选为「无」。\n"
+            "如果「仅本曲」和「全局」都改过，需要分别清一次。"
+        )
+        empty_tip.setWordWrap(True)
+        empty_tip.setStyleSheet("color:#888;")
+        layout.addWidget(empty_tip)
+
+        # 读音类型：决定这条自定义会在哪个标注模式下显示。
+        # 手动补读音（汉字）不受片假名开关影响，所以那种弹窗不显示这一项。
+        self._kind_combo = None
+        self._kind_touched = False
+        # 类型只对纯片假名词有意义；汉字/数字的注音不受片假名开关影响
+        is_katakana_word = bool(
+            re.search(r"[\u30a1-\u30fa\u30fc]", word)
+            and not re.search(r"[\u3041-\u3096]", word)
+        )
+        if show_kind and is_katakana_word:
+            layout.addWidget(QLabel("这条注音按什么类型显示："))
+            self._kind_combo = QComboBox()
+            self._kind_combo.addItem("平假名", pronunciation.KIND_HIRAGANA)
+            self._kind_combo.addItem("英文", pronunciation.KIND_ENGLISH)
+            target = kind if kind in pronunciation.READING_KINDS \
+                else pronunciation.infer_kind(reading)
+            index = self._kind_combo.findData(target)
+            self._kind_combo.setCurrentIndex(max(0, index))
+            # 用户一旦自己改过类型，就不再自动跟着文字变
+            self._kind_combo.activated.connect(
+                lambda _index: setattr(self, "_kind_touched", True))
+            layout.addWidget(self._kind_combo)
+            type_tip = QLabel(
+                "罗马音选平假名，英文单词选英文。\n"
+                "直接打字时程序会先自动判断，判断不对再手动改。"
+            )
+            type_tip.setWordWrap(True)
+            type_tip.setStyleSheet("color:#888;")
+            layout.addWidget(type_tip)
 
         # ---- 内嵌假名软键盘：平假名 / 片假名切换 ----
         kb_head = QHBoxLayout()
@@ -198,11 +241,15 @@ class WordEditDialog(QDialog):
         layout.addWidget(QLabel(f"作用范围（当前歌曲：{song_label}）"))
         self._radio_song = QRadioButton("仅本曲（只改这一首，最安全）")
         self._radio_global = QRadioButton("全局（所有歌曲里这个词都改）")
-        self._radio_song.setChecked(True)
         # 放进同一个按钮组，保证两个选项互斥（点一个另一个自动取消）
         self._scope_group = QButtonGroup(self)
         self._scope_group.addButton(self._radio_song)
         self._scope_group.addButton(self._radio_global)
+        # 预选当前自定义读音所在的范围，避免删除时删错地方
+        if scope == pronunciation.SCOPE_GLOBAL:
+            self._radio_global.setChecked(True)
+        else:
+            self._radio_song.setChecked(True)
         layout.addWidget(self._radio_song)
         layout.addWidget(self._radio_global)
 
@@ -216,8 +263,10 @@ class WordEditDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-        # 空输入时不允许点确定（避免把读音改成空字符串）
+        # 空内容也允许保存：用户可以用它删除已有的自定义读音
         self._edit.textChanged.connect(self._update_ok_state)
+        # 用户没手动选类型时，跟着输入内容自动切换（きみ/ speed / ru-ru）
+        self._edit.textChanged.connect(self._auto_kind)
         self._update_ok_state(self._edit.text())
 
         # 保证弹窗不超出屏幕：高度留给标题栏和任务栏，键盘区自己滚动
@@ -261,20 +310,39 @@ class WordEditDialog(QDialog):
         for button, hiragana in self._kana_buttons:
             button.setText(_to_katakana(hiragana) if katakana else hiragana)
 
+    def _auto_kind(self, text: str):
+        """用户没手动选类型时，按输入内容自动切到平假名/英文。"""
+        if self._kind_combo is None or self._kind_touched:
+            return
+        kind = pronunciation.infer_kind(text)
+        if not kind:
+            return
+        index = self._kind_combo.findData(kind)
+        if index >= 0 and index != self._kind_combo.currentIndex():
+            self._kind_combo.setCurrentIndex(index)
+
     def _update_ok_state(self, text: str):
+        """空内容也允许点保存：留空 = 删除这条自定义读音。"""
         ok_button = self.findChild(QDialogButtonBox).button(
             QDialogButtonBox.StandardButton.Ok
         )
-        ok_button.setEnabled(bool(text.strip()))
+        ok_button.setEnabled(True)
 
     def values(self):
-        """返回 (新读音, 作用范围)。范围是 pronunciation.SCOPE_SONG / SCOPE_GLOBAL。"""
+        """返回 (新读音, 作用范围, 读音类型)。
+
+        范围是 pronunciation.SCOPE_SONG / SCOPE_GLOBAL；
+        类型是 pronunciation.KIND_HIRAGANA / KIND_ENGLISH。
+        """
         scope = (
             pronunciation.SCOPE_GLOBAL
             if self._radio_global.isChecked()
             else pronunciation.SCOPE_SONG
         )
-        return self._edit.text().strip(), scope
+        kind = (self._kind_combo.currentData()
+                if self._kind_combo is not None
+                else pronunciation.KIND_HIRAGANA)
+        return self._edit.text().strip(), scope, kind
 
 
 class RomajiEditDialog(QDialog):

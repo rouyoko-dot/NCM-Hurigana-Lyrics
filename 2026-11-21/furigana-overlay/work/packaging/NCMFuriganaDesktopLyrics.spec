@@ -89,7 +89,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="网易云振假名桌面歌词",
+    name="NCM-Hurigana-Lyrics",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -106,6 +106,6 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=False,
-    # 便携版文件夹名与 exe 名保持一致（均为中文）
-    name="网易云振假名桌面歌词",
+    # 便携版文件夹名与 exe 名保持一致（均为英文）
+    name="NCM-Hurigana-Lyrics",
 )
