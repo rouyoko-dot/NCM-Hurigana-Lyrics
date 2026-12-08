@@ -84,14 +84,16 @@
 ## 纠正读音
 
 1. 发现注音有错误，解锁后右键歌词里的词可以改读音，可选只改这一首或应用全部歌曲；右键罗马音那行可以整行改写。
+
+   <p align="center"><img src="https://raw.githubusercontent.com/rouyoko-dot/NCM-Hurigana-Lyrics/main/docs/images/pronunciation_edit_lyrics.jpg" alt="右键歌词中的词修改读音"></p>
+
 2. 片假名、英文、数字、标点、特殊符号都支持手动增加读音注解。
+
+   <p align="center"><img src="https://raw.githubusercontent.com/rouyoko-dot/NCM-Hurigana-Lyrics/main/docs/images/pronunciation_edit.jpg" alt="修改读音窗口"></p>
+
 3. 改完马上生效，重启不失效，支持导出导入备份。
 
-<p align="center"><img src="https://raw.githubusercontent.com/rouyoko-dot/NCM-Hurigana-Lyrics/main/docs/images/pronunciation_edit_lyrics.jpg" alt="右键歌词中的词修改读音"></p>
-
-<p align="center"><img src="https://raw.githubusercontent.com/rouyoko-dot/NCM-Hurigana-Lyrics/main/docs/images/pronunciation_edit.jpg" alt="修改读音窗口"></p>
-
-<p align="center"><img src="https://raw.githubusercontent.com/rouyoko-dot/NCM-Hurigana-Lyrics/main/docs/images/settings_backup.png" alt="自定义注音库的导出与导入"></p>
+   <p align="center"><img src="https://raw.githubusercontent.com/rouyoko-dot/NCM-Hurigana-Lyrics/main/docs/images/settings_backup.png" alt="自定义注音库的导出与导入"></p>
 
 ## 其他功能
 
