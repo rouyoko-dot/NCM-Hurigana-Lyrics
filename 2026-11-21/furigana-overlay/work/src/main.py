@@ -2372,8 +2372,8 @@ class App:
         """
         if self._update_checking:
             if not silent:
-                QMessageBox.information(
-                    self.overlay, "检查更新", "正在检查更新，请稍候…")
+                self._show_update_message(
+                    "检查更新", "正在检查更新，请稍候…")
             return
         # 启动检查按上次检查时间节流；手动检查永远真的去请求
         now = int(time.time())
@@ -2416,9 +2416,10 @@ class App:
                 # 启动检查失败：只记日志，不打扰用户；手动检查才提示
                 print(f"[更新] 检查失败：{payload}", flush=True)
                 if not silent:
-                    QMessageBox.warning(
-                        self.overlay, "检查更新失败",
-                        f"暂时连不上 GitHub，请稍后再试。\n\n{payload}")
+                    self._show_update_message(
+                        "检查更新失败",
+                        f"暂时连不上 GitHub，请稍后再试。\n\n{payload}",
+                        QMessageBox.Icon.Warning)
                 continue
 
             # 请求成功才记录检查时间（失败时下次启动还能重试）
@@ -2428,8 +2429,8 @@ class App:
             if info is None:
                 print("[更新] 当前已是最新版本", flush=True)
                 if not silent:
-                    QMessageBox.information(
-                        self.overlay, "检查更新",
+                    self._show_update_message(
+                        "检查更新",
                         f"当前已是最新版本（v{__version__}）。")
                 continue
 
@@ -2457,12 +2458,47 @@ class App:
         else:
             self._show_update_dialog(info)
 
+    def _show_update_message(self, title: str, text: str,
+                             icon=QMessageBox.Icon.Information):
+        """更新相关的简单提示框（不用 exec，避免把置顶歌词条锁死）。
+
+        和「连接并重启网易云」的确认框同一套做法：
+        - 无父窗口 + Win32 真置顶，保证压在歌词条上面；
+        - 非模态 + 自己跑事件循环，模态不会把歌词条禁用。
+        """
+        box = QMessageBox()
+        box.setWindowFlags(
+            Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        box.setWindowTitle(title)
+        box.setIcon(icon)
+        box.setText(text)
+        ok = box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(ok)
+
+        loop = QEventLoop()
+        ok.clicked.connect(loop.quit)
+        box.rejected.connect(loop.quit)
+        box.show()
+        QTimer.singleShot(0, lambda: self._place_box_topmost(box))
+        QTimer.singleShot(150, lambda: force_topmost(box))
+        loop.exec()
+        box.close()
+
     def _show_update_dialog(self, info):
-        """更新详情窗口：说明 + 前往下载 / 稍后 / 跳过这个版本。"""
+        """更新详情窗口：说明 + 前往下载 / 稍后 / 跳过这个版本。
+
+        注意：这里也不能用 box.exec()。exec() 是应用级模态，
+        而歌词条是置顶悬浮窗，弹窗一旦被它压住，就会出现
+        "点哪里都没反应、只能从任务栏关掉"的死锁。
+        """
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
 
-        box = QMessageBox(self.overlay)
+        box = QMessageBox()
+        box.setWindowFlags(
+            Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        box.setWindowModality(Qt.WindowModality.NonModal)
         box.setWindowTitle("发现新版本")
         box.setIcon(QMessageBox.Icon.Information)
         box.setText(f"发现新版本 v{info.version}")
@@ -2480,14 +2516,37 @@ class App:
         btn_skip = box.addButton(
             "跳过这个版本", QMessageBox.ButtonRole.DestructiveRole)
         box.setDefaultButton(btn_download)
-        box.exec()
+        box.setEscapeButton(btn_later)
 
-        clicked = box.clickedButton()
-        if clicked is btn_download:
+        state = {"action": "later"}
+        loop = QEventLoop()
+
+        def finish(action: str):
+            state["action"] = action
+            if loop.isRunning():
+                loop.quit()
+
+        btn_download.clicked.connect(lambda: finish("download"))
+        btn_later.clicked.connect(lambda: finish("later"))
+        btn_skip.clicked.connect(lambda: finish("skip"))
+        # 点右上角 X 或按 Esc 都按「稍后」处理
+        box.rejected.connect(lambda: finish("later"))
+
+        box.show()
+        QTimer.singleShot(0, lambda: self._place_box_topmost(box))
+        QTimer.singleShot(150, lambda: force_topmost(box))
+        loop.exec()
+
+        # 先记下用户的选择再关窗：关窗时可能再发一次 rejected，
+        # 如果关完再读 state，会把「前往下载」误改成「稍后」。
+        action = state["action"]
+        box.close()
+
+        if action == "download":
             url = info.download_url or info.page_url
             QDesktopServices.openUrl(QUrl(url))
             print(f"[更新] 已打开下载页：{url}", flush=True)
-        elif clicked is btn_skip:
+        elif action == "skip":
             self.settings.skipped_update_version = info.version
             settings_store.save_settings(self.settings)
             print(
