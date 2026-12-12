@@ -102,7 +102,8 @@ class WordEditDialog(QDialog):
 
     def __init__(self, word: str, reading: str, song_label: str, parent=None,
                  candidates=None, scope: str = pronunciation.SCOPE_SONG,
-                 kind: str = "", show_kind: bool = True):
+                 kind: str = "", show_kind: bool = True,
+                 show_occurrence: bool = True):
         super().__init__(parent)
         self.setWindowTitle("修改读音")
         self.setMinimumWidth(460)
@@ -148,6 +149,13 @@ class WordEditDialog(QDialog):
         self._edit = QLineEdit(reading)
         self._edit.selectAll()
         self._edit.setPlaceholderText("例：きみ / キミ / kimi")
+        # 打开时预填的是旧读音：第一次点软键盘应当整体替换，而不是接在后面。
+        # 用一个标记记录"还没开始输入"，比依赖选中状态可靠（窗口焦点变化时
+        # 选中状态可能已经失效，insert() 就变成在末尾追加了）。
+        self._pending_replace = bool((reading or "").strip())
+        # 用户自己用键盘改过之后，就不再自动清空，避免把刚打的字冲掉
+        self._edit.textEdited.connect(
+            lambda _text: setattr(self, "_pending_replace", False))
         layout.addWidget(QLabel("新读音（平假名 / 片假名 / 罗马字都行）："))
         layout.addWidget(self._edit)
         # 明确告诉用户：清空也能保存，而且清空就是删除这条自定义
@@ -155,7 +163,7 @@ class WordEditDialog(QDialog):
             "留空保存 = 删除当前作用范围的自定义读音，恢复默认。\n"
             "如果这是片假名自动注音，留空不会关闭开关；要完全不显示，"
             "请把「片假名标注」选为「无」。\n"
-            "如果「仅本曲」和「全局」都改过，需要分别清一次。"
+            "如果「当前字词」「仅本曲」「全局」都改过，需要分别清一次。"
         )
         empty_tip.setWordWrap(True)
         empty_tip.setStyleSheet("color:#888;")
@@ -239,17 +247,25 @@ class WordEditDialog(QDialog):
 
         # ---- 作用范围：默认"仅本曲"，因为影响面最小 ----
         layout.addWidget(QLabel(f"作用范围（当前歌曲：{song_label}）"))
-        self._radio_song = QRadioButton("仅本曲（只改这一首，最安全）")
-        self._radio_global = QRadioButton("全局（所有歌曲里这个词都改）")
-        # 放进同一个按钮组，保证两个选项互斥（点一个另一个自动取消）
+        self._show_occurrence = bool(show_occurrence)
+        # "仅当前这一处"：同一个词在歌里出现多次、读法不同时用这个
+        self._radio_occurrence = QRadioButton("仅当前字词")
+        self._radio_song = QRadioButton("仅本曲")
+        self._radio_global = QRadioButton("全局（所有歌曲）")
+        # 放进同一个按钮组，保证三个选项互斥（点一个另外两个自动取消）
         self._scope_group = QButtonGroup(self)
+        self._scope_group.addButton(self._radio_occurrence)
         self._scope_group.addButton(self._radio_song)
         self._scope_group.addButton(self._radio_global)
         # 预选当前自定义读音所在的范围，避免删除时删错地方
-        if scope == pronunciation.SCOPE_GLOBAL:
+        if scope == pronunciation.SCOPE_OCCURRENCE and self._show_occurrence:
+            self._radio_occurrence.setChecked(True)
+        elif scope == pronunciation.SCOPE_GLOBAL:
             self._radio_global.setChecked(True)
         else:
             self._radio_song.setChecked(True)
+        if self._show_occurrence:
+            layout.addWidget(self._radio_occurrence)
         layout.addWidget(self._radio_song)
         layout.addWidget(self._radio_global)
 
@@ -275,25 +291,39 @@ class WordEditDialog(QDialog):
             avail = screen.availableGeometry()
             self.setMaximumHeight(max(320, avail.height() - 80))
             self.setMaximumWidth(max(420, avail.width() - 60))
+        # 打开就把焦点放到输入框：预填的旧读音保持全选，直接打字即可替换
+        self._edit.setFocus()
 
     # ------------------------------------------------------------------
     # 软键盘
     # ------------------------------------------------------------------
     def _apply_candidate(self, reading: str):
         """点候选胶囊：把读音填进输入框（光标放到末尾），用户还能继续手改。"""
+        self._pending_replace = False
         self._edit.setText(reading)
         self._edit.setFocus()
         self._edit.setCursorPosition(len(reading))
 
     def _insert_text(self, hiragana: str):
-        """在光标处插入字符，不覆盖已有内容；光标留在输入框里方便继续点。"""
+        """点软键盘输入一个假名。
+
+        刚打开窗口时输入框里预填着旧读音：第一次点假名要先清空再输入，
+        否则会出现"在旧读音后面追加"的问题。清空之后再次点击就是正常追加。
+        """
         text = _to_katakana(hiragana) if self._kana_mode.currentData() == "katakana" \
             else hiragana
+        if self._pending_replace:
+            self._edit.clear()
+            self._pending_replace = False
+        elif self._edit.hasSelectedText():
+            # 用户手动选中了一段文字：先删掉选中的部分，符合"打字替换"的直觉
+            self._edit.del_()
         self._edit.insert(text)
         self._edit.setFocus()
 
     def _backspace(self):
         """退格：有选中内容就删选中，否则删光标前一个字符。"""
+        self._pending_replace = False
         if self._edit.hasSelectedText():
             self._edit.del_()
         else:
@@ -301,6 +331,7 @@ class WordEditDialog(QDialog):
         self._edit.setFocus()
 
     def _clear(self):
+        self._pending_replace = False
         self._edit.clear()
         self._edit.setFocus()
 
@@ -331,14 +362,15 @@ class WordEditDialog(QDialog):
     def values(self):
         """返回 (新读音, 作用范围, 读音类型)。
 
-        范围是 pronunciation.SCOPE_SONG / SCOPE_GLOBAL；
+        范围是 pronunciation.SCOPE_OCCURRENCE / SCOPE_SONG / SCOPE_GLOBAL；
         类型是 pronunciation.KIND_HIRAGANA / KIND_ENGLISH。
         """
-        scope = (
-            pronunciation.SCOPE_GLOBAL
-            if self._radio_global.isChecked()
-            else pronunciation.SCOPE_SONG
-        )
+        if self._show_occurrence and self._radio_occurrence.isChecked():
+            scope = pronunciation.SCOPE_OCCURRENCE
+        elif self._radio_global.isChecked():
+            scope = pronunciation.SCOPE_GLOBAL
+        else:
+            scope = pronunciation.SCOPE_SONG
         kind = (self._kind_combo.currentData()
                 if self._kind_combo is not None
                 else pronunciation.KIND_HIRAGANA)

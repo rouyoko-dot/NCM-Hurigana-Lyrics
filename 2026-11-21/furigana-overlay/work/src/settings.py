@@ -50,7 +50,15 @@ class Settings:
     ncm_read_progress: bool = False
     # 手动指定的网易云可执行文件路径；空字符串 = 自动识别（运行中的客户端 → 常见安装目录）
     ncm_exe_path: str = ""
+    # ---- 更新检查 ----
+    # 用户点过「跳过这个版本」后记下的版本号：同一个版本不再提示
+    skipped_update_version: str = ""
+    # 上次检查更新的 Unix 时间戳（秒），用于启动时静默检查的节流
+    last_update_check: int = 0
     always_on_top: bool = True       # 歌词条是否永远置顶（齿轮菜单和更多设置同源）
+    # 桌面歌词上次关闭前是否处于锁定状态：下次启动沿用，不再固定为"未锁定"。
+    # 这是运行状态而不是外观设置，但为了能跨启动记住，和设置一起存盘。
+    locked: bool = False
     # 整体时间补偿（毫秒，负=提前、正=延后）：作用所有歌曲。
     # 实际生效值 = 本曲对准补偿 + 整体补偿。
     global_offset_ms: int = 0
@@ -96,6 +104,7 @@ class Settings:
             self.bg_opacity = 78
         self.outline = bool(self.outline)
         self.always_on_top = bool(self.always_on_top)
+        self.locked = bool(self.locked)
         self.ncm_read_progress = bool(self.ncm_read_progress)
         low_off, high_off = self.GLOBAL_OFFSET_RANGE
         try:
@@ -141,6 +150,13 @@ class Settings:
             value = getattr(self, name, "")
             if not isinstance(value, str):
                 setattr(self, name, "")
+        # 更新检查：跳过版本号只接受字符串；时间戳只接受非负整数
+        if not isinstance(getattr(self, "skipped_update_version", ""), str):
+            self.skipped_update_version = ""
+        try:
+            self.last_update_check = max(0, int(self.last_update_check))
+        except (TypeError, ValueError):
+            self.last_update_check = 0
 
     def to_dict(self) -> dict:
         return asdict(self)

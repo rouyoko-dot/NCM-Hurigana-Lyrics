@@ -115,6 +115,9 @@ class RubyPiece:
     # 注音字号比例：默认 1.0（跟普通注音一样大）。
     # 英文注音统一取 0.8（字母比假名窄而矮，缩小一点才不会顶到左右两边）。
     ruby_scale: float = 1.0
+    # 这个词在本行是第几次出现（从 0 开始）。
+    # 同一个词在一首歌里可能出现多次、读法还不一样，靠它区分"只改这一处"。
+    word_occ: int = 0
 
 
 @dataclass
@@ -256,14 +259,16 @@ def _align(surface: str, reading: str):
     return rec(0, 0)
 
 
-def _merge_fixed_words(pieces, overrides=None):
+def _merge_fixed_words(pieces, overrides=None, occurrence_overrides=None):
     """把被分词器拆开的熟字训合回去（一人 → ひとり）。
 
     合出来的整词也要过一遍用户纠错表：用户改的正是「一人」这个整词，
     如果只在分词阶段查表，永远查不到（分词器给的是「一」「人」两段）。
     """
     overrides = overrides or {}
+    occurrence_overrides = occurrence_overrides or {}
     merged = []
+    is_new = []
     i = 0
     while i < len(pieces):
         if i + 1 < len(pieces):
@@ -277,10 +282,35 @@ def _merge_fixed_words(pieces, overrides=None):
                 merged.append(RubyPiece(word, reading, word, reading,
                                         pos=getattr(pieces[i], "pos", ""),
                                         ruby_scale=scale))
+                is_new.append(True)
                 i += 2
                 continue
         merged.append(pieces[i])
+        is_new.append(False)
         i += 1
+
+    # 普通词的 word_occ 在 annotate_line 里已经按整词编好号了，这里不能重编：
+    # 一个多字词会拆成好几块（傀 / 儡），它们共用同一个出现序号。
+    # 只有熟字训合成出来的新整词需要补一个序号，并且避开已有同名词。
+    counts = {}
+    for piece in merged:
+        if piece.word:
+            counts[piece.word] = max(
+                counts.get(piece.word, 0), piece.word_occ + 1)
+    for piece, new in zip(merged, is_new):
+        if not new or not piece.word:
+            continue
+        occ = counts.get(piece.word, 0)
+        counts[piece.word] = occ + 1
+        piece.word_occ = occ
+        # 合成词只有一个显示块，单处读音可以直接整块替换
+        key = (piece.word, occ)
+        if key in occurrence_overrides:
+            reading, scale = normalize_display_reading(
+                occurrence_overrides[key])
+            piece.ruby = reading
+            piece.word_reading = reading
+            piece.ruby_scale = scale
     return merged
 
 
@@ -391,7 +421,9 @@ class FuriganaEngine:
     def annotate_line(self, text: str, overrides=None,
                       is_translation=None, changes_out=None,
                       katakana_mode: str = "off",
-                      override_kinds: dict | None = None) -> AnnotatedLine:
+                      override_kinds: dict | None = None,
+                      occurrence_overrides: dict | None = None,
+                      occurrence_kinds: dict | None = None) -> AnnotatedLine:
         """给一行歌词做注音。
 
         is_translation：加载歌词时已经明确标好的"这是翻译行"（True/False）；
@@ -404,6 +436,9 @@ class FuriganaEngine:
 
         katakana_mode：片假名标注模式 off/hiragana/english。
         override_kinds：{词: 读音类型}，用来判断自定义读音该在哪个模式显示。
+        occurrence_overrides：{(词, 本行出现序号): 读音}，只对这一行生效；
+        比 overrides 更具体，命中时优先于本曲/全局读音。
+        occurrence_kinds：{(词, 本行出现序号): 类型}，配合上面使用。
         """
         if not text.strip():
             return AnnotatedLine(text, [], "")
@@ -439,6 +474,11 @@ class FuriganaEngine:
             return AnnotatedLine(text, [RubyPiece(text, "")], f"分词失败: {exc}")
 
         overrides = overrides or {}
+        override_kinds = override_kinds or {}
+        occurrence_overrides = occurrence_overrides or {}
+        occurrence_kinds = occurrence_kinds or {}
+        # 记录每个词在本行已经出现过几次，用来给"同一个词的第几处"编号
+        word_counts = {}
         pieces = []
         cursor = 0
         for idx, token in enumerate(tokens):
@@ -455,9 +495,28 @@ class FuriganaEngine:
             # 不含汉字 → 假名/片假名/数字/标点/图形，走专门的分支
             # （可能显示用户读音、片假名模式注音，或只是保留整词供右键）
             if not KANJI_RE.search(norm_surface):
-                pieces.append(_non_kanji_piece(
+                piece = _non_kanji_piece(
                     surface, norm_surface, overrides, katakana_mode, pos,
-                    override_kinds))
+                    override_kinds)
+                # 这一块如果是可纠错的词，再检查有没有"只改这一处"的读音
+                if piece.word:
+                    occ = word_counts.get(piece.word, 0)
+                    okey = (piece.word, occ)
+                    if okey in occurrence_overrides:
+                        local_overrides = dict(overrides)
+                        local_overrides[surface] = occurrence_overrides[okey]
+                        local_overrides[norm_surface] = occurrence_overrides[okey]
+                        local_kinds = dict(override_kinds)
+                        occ_kind = occurrence_kinds.get(okey)
+                        if occ_kind:
+                            local_kinds[surface] = occ_kind
+                            local_kinds[norm_surface] = occ_kind
+                        piece = _non_kanji_piece(
+                            surface, norm_surface, local_overrides,
+                            katakana_mode, pos, local_kinds)
+                    piece.word_occ = occ
+                    word_counts[piece.word] = occ + 1
+                pieces.append(piece)
                 continue
 
             # 词典里查不到读音 → 不猜，原样显示
@@ -472,8 +531,12 @@ class FuriganaEngine:
             # 原字和还原字都查一次：老纠错库按屏幕上看到的「响」存，
             # 新逻辑也能接受按「響」存的条目。
             # 用户可能填假名、片假名或英文，统一整理成显示值 + 字号比例。
+            # 先看"只改这一处"的读音，它比本曲/全局更具体，命中就优先用。
+            occ = word_counts.get(surface, 0)
+            custom = occurrence_overrides.get((surface, occ))
+            if not custom:
+                custom = overrides.get(surface) or overrides.get(norm_surface)
             custom_scale = 1.0
-            custom = overrides.get(surface) or overrides.get(norm_surface)
             if custom:
                 hira, custom_scale = normalize_display_reading(custom)
 
@@ -481,7 +544,8 @@ class FuriganaEngine:
             if segments is None:
                 # 对不齐（极少见，通常是特殊写法/用户填了英文）→ 整词注音，保证不丢读音
                 pieces.append(RubyPiece(surface, hira, surface, hira, pos=pos,
-                                        ruby_scale=custom_scale))
+                                        ruby_scale=custom_scale, word_occ=occ))
+                word_counts[surface] = occ + 1
                 continue
 
             # 同一个词的几段共用 word / word_reading，右键点任意一段都能定位到整词
@@ -492,14 +556,19 @@ class FuriganaEngine:
                     base = norm_base
                 seg_cursor += len(norm_base)
                 pieces.append(RubyPiece(base, ruby, surface, hira, pos=pos,
-                                        ruby_scale=custom_scale))
+                                        ruby_scale=custom_scale, word_occ=occ))
+            word_counts[surface] = occ + 1
 
-        return AnnotatedLine(text, _merge_fixed_words(pieces, overrides), "")
+        return AnnotatedLine(
+            text,
+            _merge_fixed_words(pieces, overrides, occurrence_overrides), "")
 
     def annotate_lines(self, texts, overrides=None, flags=None,
                        log_key=None, log_label="",
                        katakana_mode: str = "off",
-                       override_kinds: dict | None = None) -> list:
+                       override_kinds: dict | None = None,
+                       occurrence_overrides_list=None,
+                       occurrence_kinds_list=None) -> list:
         """批量注音（加载歌词时一次做完，避免每帧都算）。
 
         flags：逐行的"翻译行"标记（来自 lyrics.LyricLine.is_translation）。
@@ -507,6 +576,8 @@ class FuriganaEngine:
         log_key 相同（同一首歌）时只打一次字形还原汇总，避免刷屏。
         katakana_mode：片假名标注模式，逐行原样传给 annotate_line。
         override_kinds：{词: 读音类型}，逐行原样传给 annotate_line。
+        occurrence_overrides_list / occurrence_kinds_list：与 texts 一一对应的
+        逐行"单处读音"表，用于"同一个词不同位置读法不同"的纠错。
         """
         overrides = overrides or {}
         override_kinds = override_kinds or {}
@@ -519,10 +590,16 @@ class FuriganaEngine:
         changed_lines = []
         for index, (text, is_translation) in enumerate(zip(texts, flags)):
             changes = []
+            occ_over = (occurrence_overrides_list[index]
+                        if occurrence_overrides_list else None)
+            occ_kinds = (occurrence_kinds_list[index]
+                         if occurrence_kinds_list else None)
             result.append(self.annotate_line(
                 text, overrides, is_translation=is_translation,
                 changes_out=changes, katakana_mode=katakana_mode,
-                override_kinds=override_kinds))
+                override_kinds=override_kinds,
+                occurrence_overrides=occ_over,
+                occurrence_kinds=occ_kinds))
             if changes:
                 changed_lines.append((index + 1, changes))
         self._log_variants(log_key, log_label, changed_lines)
@@ -599,6 +676,8 @@ def apply_manual_readings(line: AnnotatedLine, manual: dict) -> AnnotatedLine:
                 word="" if reading else piece.word,
                 word_reading="" if reading else piece.word_reading,
                 pos=piece.pos,
+                # 保留"这个词在本行第几次出现"，右键才能继续定位到这一处
+                word_occ=piece.word_occ,
             ))
         pos += len(base)
     line.pieces = pieces

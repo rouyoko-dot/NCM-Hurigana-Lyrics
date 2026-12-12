@@ -71,10 +71,12 @@ UNLOCK_HOVER_DELAY_S = 1.0
 class OverlayWindow(QWidget):
     """半透明置顶歌词条（纯歌词）。"""
 
-    # 用户在歌词上右键了某个词：参数是 (整词原文, 当前读音)。
+    # 用户在歌词上右键了某个词：参数是
+    # (整词原文, 当前读音, 行号, 该词在本行第几次出现[从 0 开始])。
+    # 行号和出现序号用来支持"只改这一处"的读音（同一个词不同位置读法不同）。
     # 覆盖层只负责"告诉我点了哪个词"，改读音、存盘、重绘都由 main 里的 App 处理，
     # 这样界面和业务逻辑分开，覆盖层不需要知道纠错库的存在。
-    word_edit_requested = Signal(str, str)
+    word_edit_requested = Signal(str, str, int, int)
 
     # 右键一个"没有注音"的汉字：参数是
     # (行号, 整行原文, 汉字, 该汉字在这一行第几次出现[从 0 开始])。
@@ -1591,12 +1593,13 @@ class OverlayWindow(QWidget):
             self._hover_zones.append(zone)
 
         # ---- 右键命中区：跟着同一偏移走，平移时不会错位 ----
-        for rect, word, reading in entry["hits"]:
+        for rect, word, reading, word_occ in entry["hits"]:
             hit_rect = rect.translated(dx, dy)
             if line.is_romaji:
                 self._romaji_hits.append(hit_rect)
             elif word:
-                self._hit_units.append((hit_rect, word, reading))
+                self._hit_units.append(
+                    (hit_rect, word, reading, line.line_index, word_occ))
         # 没有注音的汉字：单字命中区，供"手动补读音"
         for rect, ch, occ, idx, text, reading in entry.get("manual_hits", []):
             self._manual_hits.append(
@@ -1679,12 +1682,13 @@ class OverlayWindow(QWidget):
             self._draw_outlined(painter, base_rect, unit.base, color)
 
             if line.is_romaji:
-                hits.append((QRectF(base_rect), "", ""))
+                hits.append((QRectF(base_rect), "", "", 0))
             elif unit.word:
                 hit = QRectF(base_rect)
                 if ruby_rect is not None:
                     hit = hit.united(ruby_rect)
-                hits.append((hit, unit.word, unit.word_reading))
+                # 第 4 个值是"这个词在本行第几次出现"，供"只改这一处"定位
+                hits.append((hit, unit.word, unit.word_reading, unit.word_occ))
             elif not line.is_romaji:
                 # 没有整词注音：给每个汉字一个独立的命中矩形，
                 # 用来"右键任意汉字补读音"（译文行也允许手动补）。
@@ -1887,12 +1891,13 @@ class OverlayWindow(QWidget):
             zone = QRectF(dx + 2, zone_top, pix_w - 4, zone_bottom - zone_top)
             self._hover_zones.append(zone)
 
-        for rect, word, reading in entry["hits"]:
+        for rect, word, reading, word_occ in entry["hits"]:
             hit_rect = rect.translated(dx, dy)
             if line.is_romaji:
                 self._romaji_hits.append(hit_rect)
             elif word:
-                self._hit_units.append((hit_rect, word, reading))
+                self._hit_units.append(
+                    (hit_rect, word, reading, line.line_index, word_occ))
 
         # 竖排的"手动补读音"单字命中区：没有整词注音的列，每个汉字一个格子
         if not line.is_romaji:
@@ -1946,11 +1951,11 @@ class OverlayWindow(QWidget):
                                              y + j * r_px * 1.06, r_px,
                                              ruby_color)
             if is_romaji:
-                hits.append((QRectF(2, y, cell_h + 4, unit_h), "", ""))
+                hits.append((QRectF(2, y, cell_h + 4, unit_h), "", "", 0))
             elif piece.word:
                 width = cell_h + (r_px * 1.3 if ruby_h else 0) + 4
                 hits.append((QRectF(2, y, width, unit_h),
-                             piece.word, piece.word_reading))
+                             piece.word, piece.word_reading, piece.word_occ))
             y += unit_h
 
         painter.end()
@@ -2147,14 +2152,14 @@ class OverlayWindow(QWidget):
                     event.accept()
                     return
             # 后画的在上层，所以从后往前找，命中最上面的那块
-            for rect, word, reading in reversed(self._hit_units):
+            for rect, word, reading, idx, word_occ in reversed(self._hit_units):
                 if rect.contains(pos):
                     print(
-                        f"[交互] 右键命中：{word!r}（当前读音 {reading!r}）"
-                        f" 位置=({pos.x():.0f},{pos.y():.0f})",
+                        f"[交互] 右键命中：{word!r}（当前读音 {reading!r}，"
+                        f"第 {word_occ + 1} 处） 位置=({pos.x():.0f},{pos.y():.0f})",
                         flush=True,
                     )
-                    self.word_edit_requested.emit(word, reading)
+                    self.word_edit_requested.emit(word, reading, idx, word_occ)
                     event.accept()
                     return
             # 没有整词注音的汉字：单字命中，交给"手动补读音"
@@ -2405,7 +2410,7 @@ class OverlayWindow(QWidget):
     def visible_words(self):
         """当前画面上可改读音的词（去重、保持显示顺序），用于日志排查。"""
         seen = []
-        for _rect, word, reading in self._hit_units:
+        for _rect, word, reading, _idx, _occ in self._hit_units:
             if all(word != w for w, _r in seen):
                 seen.append((word, reading))
         return seen
@@ -2416,7 +2421,7 @@ class OverlayWindow(QWidget):
         只用于日志排查：能直接看到"该点哪里"，实机验证时也方便复现。
         """
         points = []
-        for rect, word, reading in self._hit_units:
+        for rect, word, reading, _idx, _occ in self._hit_units:
             center = self.mapToGlobal(rect.center().toPoint())
             points.append((word, reading, center))
         return points

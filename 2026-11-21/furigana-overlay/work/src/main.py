@@ -47,11 +47,13 @@ import romaji
 import settings as settings_store
 import smtc
 import splash as splash_module
+import updater
 import win_utils
 import app_paths
 from debug_panel import DebugPanel
 from overlay import TRANSLATION_FONT_RATIO, OverlayWindow
 from settings_dialog import SettingsDialog
+from version import __version__
 from word_edit_dialog import RomajiEditDialog, WordEditDialog
 
 # 刷新间隔（毫秒）。250ms 是为了让换行跟得上歌词（0.7 秒会有明显滞后），
@@ -269,10 +271,10 @@ class App:
         # ---- 启动 / 停止 与 锁定 ----
         # 程序打开后默认「未启动」：歌词条隐藏、定时器不启动、不判断歌曲、
         # 不读歌词、不联网抓词、也不做音频探测，尽量不占资源。
-        # 锁定状态默认「解锁」：鼠标悬停能看到调整菜单栏、可以拖动；上锁后完全穿透。
-        # 两个状态都只放在内存里，不写进设置：每次打开都是未启动 + 解锁。
+        # 「未启动」不写进设置，每次打开都是未启动；
+        # 锁定状态则从设置里恢复：上次关掉时是锁定，这次启动后也保持锁定。
         self.running = False
-        self.locked = False
+        self.locked = bool(self.settings.locked)
         self._stop_at = None                # 停止时刻（monotonic），用于重启后补时间
         self._stopped_while_playing = False  # 停止那一刻是不是还在播放
 
@@ -291,6 +293,22 @@ class App:
         self._last_fetch_meta = {}  # 最近一次抓词用到的曲目信息（调试面板显示）
 
         self._build_tray()
+        # 托盘菜单已经建好：把锁定状态的文案同步成"上次关闭前的状态"。
+        # 覆盖层的实际穿透设置在真正「启动」时再套用（见 start_running）。
+        self._update_lock_action()
+
+        # ---- 更新检查 ----
+        # 和联网抓词一样：后台线程去请求，结果放进队列，主线程用定时器取。
+        # 这样 GitHub 慢或不通时，界面完全不会卡。
+        self._update_queue = queue.Queue()
+        self._update_checking = False       # 同一时间只允许一次检查
+        self._available_update = None       # 最近一次发现的新版本（更新信息）
+        self._update_timer = QTimer()
+        self._update_timer.setInterval(200)
+        self._update_timer.timeout.connect(self._drain_update_queue)
+        self._update_timer.start()
+        # 启动 2.5 秒后再查，避开启动最忙的时候；失败静默，不打扰用户
+        QTimer.singleShot(2500, lambda: self.check_updates(silent=True))
 
         # ---- 全局快捷键 ----
         # 没有默认值：settings.json 里有哪一项就注册哪一项。
@@ -422,6 +440,9 @@ class App:
         self.locked = not self.locked
         self.overlay.set_locked(self.locked)
         self._update_lock_action()
+        # 记住这次锁定状态：下次打开程序沿用（锁定就还是锁定，解锁就还是解锁）
+        self.settings.locked = self.locked
+        settings_store.save_settings(self.settings)
         print(
             f"[锁定] {'已上锁：窗口完全穿透，鼠标操作全部关闭' if self.locked else '已解锁：可以拖动 / 缩放 / 右键改读音'}"
             f"（运行状态={'已启动' if self.running else '未启动'}）",
@@ -507,12 +528,29 @@ class App:
         title, artist = self._song_pair()
         return self.pron.merged_kinds_for(title, artist)
 
-    def _reading_candidates(self, word: str):
-        """给「修改读音」弹窗准备候选读音：本曲库 → 全局库 → 内置多音字表。
+    def _occurrence_lists(self, lines):
+        """给每一行取"只在当前这一处"的读音，供批量注音时逐行套用。
 
-        为什么按这个顺序：本曲/全局是用户自己改过的，最值得复用，排前面；
+        返回两个与 lines 一一对应的列表：
+        overrides_list[i] = {(词, 该行第几处): 读音}
+        kinds_list[i]     = {(词, 该行第几处): 类型}
+        """
+        title, artist = self._song_pair()
+        overrides_list = []
+        kinds_list = []
+        for index, line in enumerate(lines):
+            overrides, kinds = self.pron.occurrences_for(
+                title, artist, index, line.text)
+            overrides_list.append(overrides)
+            kinds_list.append(kinds)
+        return overrides_list, kinds_list
+
+    def _reading_candidates(self, word: str, occurrence_value: str = ""):
+        """给「修改读音」弹窗准备候选读音：单处 → 本曲 → 全局 → 内置多音字表。
+
+        为什么按这个顺序：单处/本曲/全局是用户自己改过的，最值得复用，排前面；
         内置表只是"常见读法提示"，放最后。
-        只有来自本曲/全局的候选才带来源标记（"本曲"/"全局"），
+        只有来自单处/本曲/全局的候选才带来源标记，
         内置候选不标任何等级标签，避免让人误以为是"默认/常用/音读/训读"。
         """
         title, artist = self._song_pair()
@@ -527,6 +565,7 @@ class App:
             seen.add(value)
             result.append((value, tag))
 
+        add(occurrence_value, "这一处")
         add(song_map.get(word), "本曲")
         add(global_map.get(word), "全局")
         for value in reading_tables.candidates_for(word):
@@ -536,9 +575,18 @@ class App:
     # ------------------------------------------------------------------
     # 读音纠错
     # ------------------------------------------------------------------
-    def edit_reading(self, word: str, reading: str):
-        """覆盖层右键某个词：先弹一个小菜单确认"改的是哪个词"，再开编辑窗口。"""
-        print(f"[纠错] 打开右键菜单：词={word!r} 当前读音={reading!r}", flush=True)
+    def edit_reading(self, word: str, reading: str,
+                     line_index: int = -1, word_occ: int = 0):
+        """覆盖层右键某个词：先弹一个小菜单确认"改的是哪个词"，再开编辑窗口。
+
+        line_index / word_occ 是这个词所在的行和"本行第几处"，
+        用来支持"只改当前这一处"（同一个词不同位置读法不同）。
+        """
+        print(
+            f"[纠错] 打开右键菜单：词={word!r} 当前读音={reading!r} "
+            f"行={line_index + 1} 第{word_occ + 1}处",
+            flush=True,
+        )
         title, artist = self._song_pair()
         song_label = f"{title or '未知歌曲'} — {artist or '未知歌手'}"
         menu = QMenu(self.overlay)
@@ -552,37 +600,60 @@ class App:
         # 等菜单完全关闭、消息处理完再打开，用户才来得及输入。
         act_edit.triggered.connect(
             lambda: QTimer.singleShot(
-                150, lambda: self._open_word_dialog(word, reading, song_label)
+                150, lambda: self._open_word_dialog(
+                    word, reading, song_label, line_index, word_occ)
             )
         )
         menu.exec(QCursor.pos())
 
-    def _open_word_dialog(self, word: str, reading: str, song_label: str):
+    def _open_word_dialog(self, word: str, reading: str, song_label: str,
+                          line_index: int = -1, word_occ: int = 0):
         """弹出编辑窗口，保存后立刻重算整份歌词。"""
         title, artist = self._song_pair()
-        # 当前自定义读音存在哪个范围（本曲/全局）；弹窗据此预选，删除时不会删错
-        current_scope = self.pron.reading_scope(word, title, artist)
+        # 取这一处的整行文本：单处读音按「行号 + 整行文本」定位，歌词变了不会串行
+        line_text = ""
+        if 0 <= line_index < len(self.doc.lines):
+            line_text = self.doc.lines[line_index].text
+        # 当前自定义读音存在哪个范围（单处/本曲/全局）；弹窗据此预选，删除时不会删错
+        current_scope = self.pron.occurrence_scope_for(
+            title, artist, line_index, line_text, word, word_occ)
+        # 单处读音优先，其次本曲/全局，最后是当前显示读音
+        occurrence_value = self.pron.occurrence_reading(
+            word, word_occ, title, artist, line_index, line_text)
+        current_custom = (occurrence_value
+                          or self.pron.get_reading(word, title, artist)
+                          or reading)
         # 当前自定义读音和类型：即使当前模式不显示它，弹窗也能正确预填
-        current_custom = self.pron.get_reading(word, title, artist) or reading
-        current_kind = self.pron.reading_kind(word, title, artist)
-        # 候选：本曲/全局里已存过的读音 + 内置常用多音字表
+        current_kind = (self.pron.occurrence_kind(
+            word, word_occ, title, artist, line_index, line_text)
+            or self.pron.reading_kind(word, title, artist))
+        # 候选：这一处 / 本曲 / 全局里已存过的读音 + 内置常用多音字表
         dialog = WordEditDialog(
             word, current_custom, song_label, parent=None,
-            candidates=self._reading_candidates(word),
+            candidates=self._reading_candidates(word, occurrence_value),
             scope=current_scope or pronunciation.SCOPE_SONG,
             kind=current_kind)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         new_reading, scope, kind = dialog.values()
 
-        scope_name = "全局" if scope == pronunciation.SCOPE_GLOBAL else "仅本曲"
+        scope_name = {
+            pronunciation.SCOPE_OCCURRENCE: "仅当前字词",
+            pronunciation.SCOPE_GLOBAL: "全局",
+        }.get(scope, "仅本曲")
         kind_name = {
             pronunciation.KIND_HIRAGANA: "平假名",
             pronunciation.KIND_ENGLISH: "英文",
         }.get(kind, kind)
         # 留空 = 删除当前范围的自定义读音，恢复默认
-        saved = self.pron.set_reading(
-            word, new_reading, scope, title, artist, kind)
+        if line_text and line_index >= 0:
+            saved = self.pron.set_occurrence_reading(
+                word, new_reading, word_occ, line_index, line_text,
+                scope, title, artist, kind)
+        else:
+            # 拿不到行号/行文本（极少见）时退回按词生效，至少不会丢改动
+            saved = self.pron.set_reading(
+                word, new_reading, scope, title, artist, kind)
         # 先改内存再重算：即使存盘失败，本次使用也立刻生效（只是重启后会丢）
         self._reannotate()
         if self.panel.isVisible():
@@ -595,7 +666,8 @@ class App:
         print(
             f"[纠错] {action}"
             f"：词={word!r} 原读音={reading!r} → 新读音={new_reading!r}"
-            f" 类型={kind_name} 范围={scope_name} 歌曲={song_label}",
+            f" 类型={kind_name} 范围={scope_name}"
+            f" 行={line_index + 1} 第{word_occ + 1}处 歌曲={song_label}",
             flush=True,
         )
 
@@ -617,7 +689,9 @@ class App:
             f"{char}（第 {occ + 1} 个）", current, song_label, parent=None,
             candidates=self._reading_candidates(char),
             scope=current_scope or pronunciation.SCOPE_SONG,
-            show_kind=False)
+            show_kind=False,
+            # 手动补读音本身就是按"这一行这一个字"存，不需要再给单处选项
+            show_occurrence=False)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         new_reading, scope, _kind = dialog.values()
@@ -728,13 +802,17 @@ class App:
             return
         started = time.time()
         overrides = self._overrides()
+        # 逐行的"单处读音"：同一个词在不同位置可以读不同的音
+        occ_overrides, occ_kinds = self._occurrence_lists(self.doc.lines)
         self.annotated = self._ensure_engine().annotate_lines(
             [line.text for line in self.doc.lines], overrides,
             flags=[line.is_translation for line in self.doc.lines],
             log_key=f"{self.doc.title}|{self.doc.artist}",
             log_label=f"{self.doc.title or '未知歌曲'} / {self.doc.artist or '未知歌手'}",
             katakana_mode=self.settings.katakana_mode,
-            override_kinds=self._override_kinds())
+            override_kinds=self._override_kinds(),
+            occurrence_overrides_list=occ_overrides,
+            occurrence_kinds_list=occ_kinds)
         self._align_translation_flags()
         self._apply_manual_readings()
         self.timed_all = list(zip([line.time_ms for line in self.doc.lines], self.annotated))
@@ -2231,6 +2309,12 @@ class App:
         act_about.triggered.connect(self.show_about)
         menu.addAction(act_about)
 
+        # 检查更新：手动检查会显示结果（最新/失败/新版本详情）
+        act_check_update = QAction("检查更新…", menu)
+        act_check_update.triggered.connect(
+            lambda: self.check_updates(silent=False))
+        menu.addAction(act_check_update)
+
         menu.addSeparator()
 
         act_quit = QAction("退出", menu)
@@ -2273,6 +2357,144 @@ class App:
         self._help_dialog.raise_()
         self._help_dialog.activateWindow()
         print("[帮助] 已打开帮助窗口", flush=True)
+
+    # ------------------------------------------------------------------
+    # 更新检查（只提示 + 打开下载页，不做自动下载安装）
+    # ------------------------------------------------------------------
+    # 启动时静默检查的节流：6 小时内只请求一次，避免频繁打扰 GitHub
+    UPDATE_CHECK_INTERVAL = 6 * 3600
+
+    def check_updates(self, silent: bool = True):
+        """检查 GitHub 上有没有新版本。
+
+        silent=True：启动时自动检查，失败不提示；有新版本用托盘气泡提醒。
+        silent=False：用户点托盘「检查更新…」，成功/失败/已是最新都会给结果。
+        """
+        if self._update_checking:
+            if not silent:
+                QMessageBox.information(
+                    self.overlay, "检查更新", "正在检查更新，请稍候…")
+            return
+        # 启动检查按上次检查时间节流；手动检查永远真的去请求
+        now = int(time.time())
+        last = int(getattr(self.settings, "last_update_check", 0) or 0)
+        if silent and now - last < self.UPDATE_CHECK_INTERVAL:
+            print(
+                f"[更新] 距离上次检查不足 {self.UPDATE_CHECK_INTERVAL // 3600} 小时，"
+                f"本次启动跳过检查",
+                flush=True,
+            )
+            return
+
+        self._update_checking = True
+        print(
+            f"[更新] 开始检查更新（{'启动静默检查' if silent else '手动检查'}，"
+            f"当前 v{__version__}）",
+            flush=True,
+        )
+
+        def worker():
+            # 后台线程只负责网络请求，绝不直接碰界面
+            try:
+                info = updater.fetch_latest(__version__)
+                self._update_queue.put(("ok", info, silent))
+            except Exception as exc:
+                self._update_queue.put(("error", exc, silent))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _drain_update_queue(self):
+        """主线程取后台检查结果（由 200ms 定时器驱动）。"""
+        while True:
+            try:
+                kind, payload, silent = self._update_queue.get_nowait()
+            except queue.Empty:
+                return
+            self._update_checking = False
+
+            if kind == "error":
+                # 启动检查失败：只记日志，不打扰用户；手动检查才提示
+                print(f"[更新] 检查失败：{payload}", flush=True)
+                if not silent:
+                    QMessageBox.warning(
+                        self.overlay, "检查更新失败",
+                        f"暂时连不上 GitHub，请稍后再试。\n\n{payload}")
+                continue
+
+            # 请求成功才记录检查时间（失败时下次启动还能重试）
+            self.settings.last_update_check = int(time.time())
+            settings_store.save_settings(self.settings)
+            info = payload
+            if info is None:
+                print("[更新] 当前已是最新版本", flush=True)
+                if not silent:
+                    QMessageBox.information(
+                        self.overlay, "检查更新",
+                        f"当前已是最新版本（v{__version__}）。")
+                continue
+
+            self._available_update = info
+            print(
+                f"[更新] 发现新版本 v{info.version}（当前 v{__version__}）",
+                flush=True,
+            )
+            self._notify_update(info, silent)
+
+    def _notify_update(self, info, silent: bool):
+        """有新版本时怎么提示：启动用托盘气泡，手动检查打开详情窗口。"""
+        # 用户点过「跳过这个版本」：启动时不再打扰（手动检查仍会显示）
+        skipped = (getattr(self.settings, "skipped_update_version", "") or "").strip()
+        if silent and skipped == info.version:
+            print(f"[更新] 用户已跳过 v{info.version}，启动时不提示", flush=True)
+            return
+        if silent:
+            self.tray.showMessage(
+                f"发现新版本 v{info.version}",
+                "右键托盘 → 检查更新，查看更新内容",
+                QSystemTrayIcon.MessageIcon.Information,
+                8000,
+            )
+        else:
+            self._show_update_dialog(info)
+
+    def _show_update_dialog(self, info):
+        """更新详情窗口：说明 + 前往下载 / 稍后 / 跳过这个版本。"""
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        box = QMessageBox(self.overlay)
+        box.setWindowTitle("发现新版本")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"发现新版本 v{info.version}")
+        box.setInformativeText(
+            f"当前版本：v{__version__}\n"
+            f"最新版本：v{info.version}\n\n"
+            "建议前往 GitHub 下载最新便携版压缩包。"
+        )
+        notes = (info.notes or "").strip()
+        # 更新说明可能很长，放进“详细信息”里可滚动查看
+        box.setDetailedText(notes or "（这个版本没有填写更新说明）")
+
+        btn_download = box.addButton("前往下载", QMessageBox.ButtonRole.AcceptRole)
+        btn_later = box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        btn_skip = box.addButton(
+            "跳过这个版本", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(btn_download)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is btn_download:
+            url = info.download_url or info.page_url
+            QDesktopServices.openUrl(QUrl(url))
+            print(f"[更新] 已打开下载页：{url}", flush=True)
+        elif clicked is btn_skip:
+            self.settings.skipped_update_version = info.version
+            settings_store.save_settings(self.settings)
+            print(
+                f"[更新] 已跳过 v{info.version}，以后启动不再提示这个版本",
+                flush=True,
+            )
+        # “稍后”什么都不做，下次启动或手动检查时还会再提示
 
     def _toggle_overlay(self, visible: bool):
         """托盘「显示歌词条」：只在运行中有效（停止后窗口本来就隐藏）。"""
@@ -2723,13 +2945,17 @@ class App:
         overrides = self._overrides()
         # 一次性把所有行都注好音：比每帧现算快得多（本文件 4 行，真实歌词几十行也只要零点几秒）
         title, artist = self._song_pair()
+        # 逐行的"单处读音"：同一个词可以在不同位置读不同的音
+        occ_overrides, occ_kinds = self._occurrence_lists(doc.lines)
         self.annotated = self._ensure_engine().annotate_lines(
             [line.text for line in doc.lines], overrides,
             flags=[line.is_translation for line in doc.lines],
             log_key=f"{title}|{artist}",
             log_label=f"{title or '未知歌曲'} / {artist or '未知歌手'}",
             katakana_mode=self.settings.katakana_mode,
-            override_kinds=self._override_kinds())
+            override_kinds=self._override_kinds(),
+            occurrence_overrides_list=occ_overrides,
+            occurrence_kinds_list=occ_kinds)
         # 以解析结果为准对齐标记：防止「Weekend 愛？」这类行在注音阶段
         # 被误判成译文而从原文行序里消失。
         self._align_translation_flags()

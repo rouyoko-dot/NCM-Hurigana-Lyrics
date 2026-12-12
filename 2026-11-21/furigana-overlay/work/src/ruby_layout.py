@@ -45,6 +45,8 @@ class PlacedUnit:
     # 排版本身不需要它们，但要原样带过去，覆盖层才能算出右键命中区域。
     word: str = ""
     word_reading: str = ""
+    # 这个词在本行是第几次出现（从 0 开始），用于"只改这一处"的读音纠错
+    word_occ: int = 0
 
 
 def row_height(base_px: int, ruby_px: int, base_h: float = None,
@@ -143,6 +145,7 @@ def layout_pieces(pieces, base_px: int, ruby_px: int, max_width: float, measure)
             base_w=base_w, ruby_w=ruby_w,
             word=getattr(piece, "word", ""),
             word_reading=getattr(piece, "word_reading", ""),
+            word_occ=getattr(piece, "word_occ", 0),
         ))
 
         # 视觉右边界：基字右缘 与 居中注音右缘 取较大值

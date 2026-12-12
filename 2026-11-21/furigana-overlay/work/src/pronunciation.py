@@ -6,13 +6,15 @@
 - 注音本身由 furigana.py 算；"用户想怎么读"是另一回事，两者不能混在一起；
 - 纠错要能存盘、能导出、能按歌曲区分，这些都属于"数据管理"，放在这里最清楚。
 
-两种作用范围（优先级：本曲 > 全局 > 词典默认）：
+三种作用范围（优先级：当前这一处 > 本曲 > 全局 > 词典默认）：
+- 当前这一处：只对「这一行的这一个词」生效，用来修"同一个词在同一首歌里
+  不同位置读法不同"的情况（例如「傀儡」一处读 かいらい、另一处读 くぐつ）；
 - 仅本曲：只对「歌名|歌手」这一首生效，用来修"只有这首歌才这么读"的词；
 - 全局    ：对所有歌生效，用来修"这个词在哪儿都该这么读"。
 
 存盘格式（data/pronunciations.json）：
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "global": {"君": "きみ"},
   "global_kinds": {"君": "hiragana"},
   "songs": {
@@ -33,6 +35,12 @@
         {"line": 0, "text": "雨音响くそんな夜は", "char": "响", "occ": 0, "reading": "ひび"}
       ]
     }
+  },
+  "occurrences": {
+    "傀儡のうっつー|狮子志司": [
+      {"line": 12, "text": "傀儡が笑う", "word": "傀儡", "occ": 0,
+       "reading": "くぐつ", "kind": "hiragana"}
+    ]
   }
 }
 
@@ -63,11 +71,13 @@ import tempfile
 # 当前数据格式版本。以后字段结构变化时 +1，并在 _parse 里做兼容处理。
 # v4：给每条自定义读音增加“类型”（平假名/英文），老库自动补类型。
 # 罗马音不单独占一种类型，统一归入平假名，跟着「平假名」模式显示。
-SCHEMA_VERSION = 4
+# v5：新增 occurrences（只在当前这一处生效的读音）。
+SCHEMA_VERSION = 5
 
-# 两种作用范围的名字（界面上、日志里都用这两个值）
-SCOPE_SONG = "song"
-SCOPE_GLOBAL = "global"
+# 三种作用范围的名字（界面上、日志里都用这几个值）
+SCOPE_OCCURRENCE = "occurrence"   # 只在当前这一行这一处的这个词生效
+SCOPE_SONG = "song"               # 只对当前这首歌生效
+SCOPE_GLOBAL = "global"           # 对所有歌生效
 
 # 自定义读音的两种类型：决定它在哪个“片假名标注”模式下显示。
 # 罗马音不单独占一种类型，按平假名处理；用户可以用拉丁字母输入罗马音。
@@ -135,6 +145,11 @@ class PronStore:
         # 本曲条目额外有 "line": 行号（从 0 开始）。
         self.manual_global = []
         self.manual_songs = {}
+        # 只在当前这一处生效的读音：{"歌名|歌手": [条目, ...]}
+        # 条目：{"line": 行号, "text": 行文本, "word": 词, "occ": 该词在本行第几次出现,
+        #        "reading": 读音, "kind": 类型}
+        # 行号和整行文本都要对得上才算命中，歌词换版本后不会把读音套到别的行。
+        self.occurrence_maps = {}
         # 上一次读盘是否失败（调试面板/日志用）
         self.load_error = ""
         self.load()
@@ -151,6 +166,7 @@ class PronStore:
         self.romaji_maps = {}
         self.manual_global = []
         self.manual_songs = {}
+        self.occurrence_maps = {}
         self.load_error = ""
         if not os.path.isfile(self.path):
             return  # 第一次用，还没有文件，正常
@@ -170,21 +186,25 @@ class PronStore:
             return
         (self.global_map, self.global_kinds, self.song_maps,
          self.song_kinds, self.romaji_maps,
-         self.manual_global, self.manual_songs) = parsed
+         self.manual_global, self.manual_songs,
+         self.occurrence_maps) = parsed
         romaji_lines = sum(len(t) for t in self.romaji_maps.values())
         manual_count = len(self.manual_global) + sum(
             len(t) for t in self.manual_songs.values())
+        occurrence_count = sum(len(t) for t in self.occurrence_maps.values())
         print(
             f"[纠错] 已载入纠错库：全局 {len(self.global_map)} 条 / "
             f"分曲 {len(self.song_maps)} 首 / "
             f"罗马音 {len(self.romaji_maps)} 首共 {romaji_lines} 行 / "
-            f"手动补读音 {manual_count} 条",
+            f"手动补读音 {manual_count} 条 / "
+            f"单处读音 {occurrence_count} 条",
             flush=True,
         )
 
     @staticmethod
     def _parse(data):
-        """把读进来的 JSON 变成 (全局表, 分曲表, 罗马音表)。
+        """把读进来的 JSON 变成
+        (全局表, 分曲表, 罗马音表, 手动补读音, 单处读音)。
 
         校验原则：能用的字段就用，不能用的逐条丢弃并记日志；
         整体结构不对（比如根节点不是对象）才返回 None 让调用方降级。
@@ -192,7 +212,7 @@ class PronStore:
         if not isinstance(data, dict):
             return None
 
-        # 版本号：本版认识 1 / 2 / 3 / 4（老版本没有类型字段，下面会自动补）。
+        # 版本号：本版认识 1 ~ 5（老版本没有类型/单处读音字段，下面会自动补）。
         version = data.get("schema_version", SCHEMA_VERSION)
         if not isinstance(version, int) or version > SCHEMA_VERSION:
             print(
@@ -302,8 +322,23 @@ class PronStore:
         elif raw_manual not in (None, {}):
             print("[纠错] 手动补读音字段不是对象，已忽略", flush=True)
 
+        # 只在当前这一处生效的读音：{"歌名|歌手": [条目, ...]}
+        occurrence_maps = {}
+        raw_occurrences = data.get("occurrences", {})
+        if isinstance(raw_occurrences, dict):
+            for key, table in raw_occurrences.items():
+                if not isinstance(key, str) or not isinstance(table, list):
+                    print(f"[纠错] 单处读音条目 {key!r} 格式不对，已跳过",
+                          flush=True)
+                    continue
+                clean = PronStore._clean_occurrences(table)
+                if clean:
+                    occurrence_maps[key] = clean
+        elif raw_occurrences not in (None, {}):
+            print("[纠错] 单处读音字段不是对象，已忽略", flush=True)
+
         return (global_map, global_kinds, song_maps, song_kinds,
-                romaji_maps, manual_global, manual_songs)
+                romaji_maps, manual_global, manual_songs, occurrence_maps)
 
     @staticmethod
     def _clean_manual(raw, with_line: bool):
@@ -352,6 +387,51 @@ class PronStore:
             by_key[key] = entry
         return [by_key[key] for key in order]
 
+    @staticmethod
+    def _clean_occurrences(raw):
+        """校验并去重"只在当前这一处生效"的读音条目。
+
+        同一条记录只认 (行号, 词, 该词在本行的出现序号)；
+        读音为空的条目直接丢掉，避免出现"改了个空读音"。
+        """
+        out = []
+        if not isinstance(raw, list):
+            return out
+        by_key = {}
+        order = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            line = item.get("line")
+            text = item.get("text")
+            word = item.get("word")
+            occ = item.get("occ", 0)
+            reading = item.get("reading")
+            if not isinstance(line, int) or line < 0:
+                continue
+            if not isinstance(text, str) or not text:
+                continue
+            if not isinstance(word, str) or not word.strip():
+                continue
+            if not isinstance(occ, int) or occ < 0:
+                continue
+            if not isinstance(reading, str) or not reading.strip():
+                continue
+            kind = _coerce_kind(item.get("kind")) or infer_kind(reading)
+            entry = {
+                "line": line,
+                "text": text,
+                "word": word.strip(),
+                "occ": occ,
+                "reading": reading.strip(),
+                "kind": kind,
+            }
+            key = (line, entry["word"], occ)
+            if key not in by_key:
+                order.append(key)
+            by_key[key] = entry
+        return [by_key[key] for key in order]
+
     def save(self):
         """落盘。先写临时文件再替换，避免中途失败留下半个坏文件。"""
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
@@ -366,6 +446,7 @@ class PronStore:
                 "global": self.manual_global,
                 "songs": self.manual_songs,
             },
+            "occurrences": self.occurrence_maps,
         }
         try:
             directory = os.path.dirname(self.path) or "."
@@ -455,6 +536,133 @@ class PronStore:
             word: self.reading_kind(word, title, artist) or infer_kind(reading)
             for word, reading in merged.items()
         }
+
+    # ------------------------------------------------------------------
+    # 只在当前这一处生效的读音：按「行号 + 整行文本 + 词 + 本行出现序号」定位
+    # ------------------------------------------------------------------
+    def occurrences_for(self, title: str, artist: str, line_index: int,
+                        line_text: str):
+        """返回这一行生效的单处读音，供注音时逐行套用。
+
+        返回 (overrides, kinds)：
+          overrides: {(词, 本行出现序号): 读音}
+          kinds:     {(词, 本行出现序号): hiragana/english}
+        只认行号和整行文本都对得上的条目，歌词换版本后不会套到别的行。
+        """
+        key = _song_key(title, artist)
+        overrides = {}
+        kinds = {}
+        for entry in self.occurrence_maps.get(key, []):
+            if entry["line"] == line_index and entry["text"] == line_text:
+                pair = (entry["word"], entry["occ"])
+                overrides[pair] = entry["reading"]
+                kinds[pair] = entry["kind"]
+        return overrides, kinds
+
+    def occurrence_reading(self, word: str, occ: int, title: str,
+                           artist: str, line_index: int,
+                           line_text: str) -> str:
+        """查某个位置的单处读音；没有返回空字符串。"""
+        word = (word or "").strip()
+        if not word:
+            return ""
+        key = _song_key(title, artist)
+        for entry in self.occurrence_maps.get(key, []):
+            if (entry["line"] == line_index and entry["text"] == line_text
+                    and entry["word"] == word and entry["occ"] == occ):
+                return entry["reading"]
+        return ""
+
+    def occurrence_kind(self, word: str, occ: int, title: str,
+                        artist: str, line_index: int, line_text: str) -> str:
+        """查某个位置的单处读音类型；没有返回空字符串。"""
+        word = (word or "").strip()
+        if not word:
+            return ""
+        key = _song_key(title, artist)
+        for entry in self.occurrence_maps.get(key, []):
+            if (entry["line"] == line_index and entry["text"] == line_text
+                    and entry["word"] == word and entry["occ"] == occ):
+                return entry["kind"]
+        return ""
+
+    def occurrence_scope_for(self, title: str, artist: str, line_index: int,
+                             line_text: str, word: str, occ: int) -> str:
+        """查这个位置当前生效的自定义读音存在哪个范围。
+
+        优先级：单处 > 本曲 > 全局；都没有返回空字符串。
+        修改窗口用它预选范围，避免用户想删除时删错地方。
+        """
+        word = (word or "").strip()
+        if not word:
+            return ""
+        key = _song_key(title, artist)
+        for entry in self.occurrence_maps.get(key, []):
+            if (entry["line"] == line_index and entry["text"] == line_text
+                    and entry["word"] == word and entry["occ"] == occ):
+                return SCOPE_OCCURRENCE
+        song_map, global_map = self.maps_for(title, artist)
+        if word in song_map:
+            return SCOPE_SONG
+        if word in global_map:
+            return SCOPE_GLOBAL
+        return ""
+
+    def set_occurrence_reading(self, word: str, reading: str, occ: int,
+                               line_index: int, line_text: str, scope: str,
+                               title: str, artist: str,
+                               kind: str = "") -> bool:
+        """写入/更新一条读音，作用范围可以是单处 / 本曲 / 全局。
+
+        - 单处：只改这一行这一处的这个词；
+        - 本曲 / 全局：交给 set_reading 按词生效，同时删掉这一处可能残留的
+          单处记录，否则单处记录会继续盖住整首/全局的设置。
+        reading 为空时表示删除当前范围的这条记录。
+        """
+        word = (word or "").strip()
+        reading = (reading or "").strip()
+        if not word or not line_text:
+            return False
+        occ = max(0, int(occ))
+        key = _song_key(title, artist)
+        if scope == SCOPE_OCCURRENCE:
+            table = self.occurrence_maps.get(key, [])
+            # 先删同一位置的旧记录；有内容时再写回新值
+            table[:] = [
+                e for e in table
+                if not (e["line"] == line_index and e["word"] == word
+                        and e["occ"] == occ)
+            ]
+            if reading:
+                table.append({
+                    "line": line_index,
+                    "text": line_text,
+                    "word": word,
+                    "occ": occ,
+                    "reading": reading,
+                    "kind": _coerce_kind(kind) or infer_kind(reading),
+                })
+            if table:
+                self.occurrence_maps[key] = table
+            else:
+                self.occurrence_maps.pop(key, None)
+            return self.save()
+        # 本曲 / 全局：先清掉这一处可能存在的单处记录，再按词写入
+        table = self.occurrence_maps.get(key, [])
+        table[:] = [
+            e for e in table
+            if not (e["line"] == line_index and e["word"] == word
+                    and e["occ"] == occ)
+        ]
+        if table:
+            self.occurrence_maps[key] = table
+        else:
+            self.occurrence_maps.pop(key, None)
+        return self.set_reading(word, reading, scope, title, artist, kind)
+
+    def occurrence_count(self) -> int:
+        """单处读音总条数（调试面板用）。"""
+        return sum(len(t) for t in self.occurrence_maps.values())
 
     # ------------------------------------------------------------------
     # 手动补读音：按「行 + 汉字 + 出现序号」定位
@@ -637,7 +845,7 @@ class PronStore:
         )
 
     def clear_all(self):
-        """清空全局 + 分曲纠错 + 罗马音覆盖 + 手动补读音，并落盘。"""
+        """清空全局 + 分曲纠错 + 罗马音覆盖 + 手动补读音 + 单处读音，并落盘。"""
         self.global_map.clear()
         self.global_kinds.clear()
         self.song_maps.clear()
@@ -645,6 +853,7 @@ class PronStore:
         self.romaji_maps.clear()
         self.manual_global.clear()
         self.manual_songs.clear()
+        self.occurrence_maps.clear()
         return self.save()
 
     # ------------------------------------------------------------------
@@ -664,6 +873,7 @@ class PronStore:
                     "global": self.manual_global,
                     "songs": self.manual_songs,
                 },
+                "occurrences": self.occurrence_maps,
             }
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -693,7 +903,8 @@ class PronStore:
 
         imported_global, imported_global_kinds, imported_songs, \
             imported_song_kinds, imported_romaji, \
-            imported_manual_global, imported_manual_songs = parsed
+            imported_manual_global, imported_manual_songs, \
+            imported_occurrences = parsed
         added = 0
         for word, reading in imported_global.items():
             self.global_map[word] = reading
@@ -722,6 +933,11 @@ class PronStore:
             merged = self.manual_songs.get(song_key, []) + table
             self.manual_songs[song_key] = PronStore._clean_manual(
                 merged, with_line=True)
+            added += len(table)
+        # 单处读音按 (行号, 词, 出现序号) 合并，同位置以导入文件为准
+        for song_key, table in imported_occurrences.items():
+            merged = self.occurrence_maps.get(song_key, []) + table
+            self.occurrence_maps[song_key] = PronStore._clean_occurrences(merged)
             added += len(table)
         self.save()
         return added, 0
